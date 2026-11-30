@@ -59,12 +59,15 @@ async function onActivate(plugin: ReactRNPlugin) {
     id: SETTINGS.initIncremental,
     title: 'Make new items Incremental (Incremental Everything)',
     description:
-      'When ON, every item this plugin CREATES — added from the on-page menu OR by a global sync — or ' +
-      'ADOPTS (an existing doc named by its citation key) is also turned into an Incremental Everything ' +
-      'item: added to its queue, due today, with the priority of the Items or Zotero folder if that folder ' +
-      'is Incremental, else the default. Docs already Incremental, and docs you dismissed in Incremental ' +
-      'Everything, are left as they are. Requires the Incremental Everything plugin to be installed; ' +
-      'otherwise this is silently skipped.',
+      'When ON, every item this plugin CREATES — by a global sync, the Add button of the on-page menu, or ' +
+      'Convert Inline Citations — or ADOPTS (an existing doc named by its citation key) is also turned ' +
+      'into an Incremental Everything item, due today, with the priority of the Items or Zotero folder if ' +
+      'that folder is Incremental, else 10. Where your Incremental Everything has First Added and Rotation ' +
+      'properties, they are set to today and to the Rotation of that folder, else Default. Docs already ' +
+      'Incremental, and docs you dismissed in Incremental Everything, are left as they are. They show in ' +
+      "Incremental Everything's queue when RemNote is next opened or reloaded, or at once after its Refresh " +
+      'IncRem Cache command. Needs the Incremental Everything plugin installed and running; otherwise this ' +
+      'is silently skipped.',
     defaultValue: false,
   });
 

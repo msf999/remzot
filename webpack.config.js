@@ -113,7 +113,14 @@ if (isProd) {
   config.devServer = {
     port: 8080,
     open: true,
-    hot: true,
+    // No live-reload client (as in mo's Incremental Everything fork; 2026-11-29): RemNote runs widgets in
+    // sandboxed frames (Origin: null), which the dev server's WebSocket check rejects, so the client only
+    // looped "Trying to reconnect" and never reloaded a frame. A popup fetches its bundle afresh each time
+    // it opens; the index frame needs the plugin toggled off and on.
+    hot: false,
+    liveReload: false,
+    client: false,
+    webSocketServer: false,
     compress: true,
     watchFiles: ['src/*'],
     headers: {

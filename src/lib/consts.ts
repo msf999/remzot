@@ -6,8 +6,9 @@ export const SETTINGS = {
   apiKey: 'zotero-api-key',
   /** Optional username SLUG (zotero.org/<username>) — numeric-id item URLs 404 on zotero.org. */
   username: 'zotero-username',
-  /** When ON, every item the plugin CREATES (on-page Add + global-sync create) is also made an
-   *  Incremental Everything "incremental rem". No-ops gracefully if IE isn't installed. */
+  /** When ON, every item the plugin CREATES (global sync, on-page Add, Convert Inline Citations) or
+   *  ADOPTS (a doc named by its citekey) is also made an Incremental Everything "incremental rem"
+   *  (`makeIncremental` in sync.ts). Skipped when IE isn't running. */
   initIncremental: 'init-incremental-on-create',
   /** Optional OpenAlex API key (R-050, 2026-11-25): sent with every OpenAlex request. Without one,
    *  OpenAlex gives everyone on the same IP address one shared free daily budget. */
@@ -16,10 +17,10 @@ export const SETTINGS = {
 
 /**
  * Incremental Everything (IE) integration. IE marks a rem "incremental" by adding its `incremental`
- * powerup and writing four slots; the SDK has NO cross-plugin command/messaging API, but powerup codes
+ * powerup and writing its slots; the SDK has NO cross-plugin command/messaging API, but powerup codes
  * are GLOBAL, so we replicate IE's tagging directly (see `makeIncremental` in sync.ts). These codes
- * mirror IE's `src/lib/consts.ts` — keep in sync if a future IE version renames them. Not imported from
- * the gitignored `Information/` reference tree.
+ * mirror IE's `src/lib/consts.ts` (mo's fork: incremental-everything-mo) — keep in sync if a future IE
+ * version renames them.
  */
 export const IE = {
   powerup: 'incremental',
@@ -27,6 +28,13 @@ export const IE = {
   nextRepDateSlot: 'nextRepDate',
   repHistSlot: 'repHist',
   originalIncDateSlot: 'originalIncDate',
+  /** "First Added" and "Rotation": registered ONLY by mo's fork (incremental-everything-mo), not by the
+   *  original IE, so `makeIncremental` writes them only when the running IE registers them. The fork's
+   *  own enrolment writes First Added = today and Rotation = the closest incremental ancestor's, else
+   *  "Default" (its `initIncrementalRem` / `getInitialRotation`, read 2026-11-29). */
+  firstAddedSlot: 'firstAdded',
+  rotationSlot: 'rotation',
+  defaultRotation: 'Default',
   /** IE's powerup on a rem the user DISMISSED from the queue — never re-enroll one of those. */
   dismissedPowerup: 'dismissed',
   /** Default priority IE assigns (0–100; we can't read IE's own `default-priority` setting). */

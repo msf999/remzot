@@ -457,9 +457,11 @@ export interface SyncContext {
   /** This knowledge base's id, for the RemNote deep link on a pushed note's first line. */
   kbId?: string;
   /**
-   * Resolved Incremental-Everything setup for `makeIncremental`, computed ONCE per run (the parent
-   * lookup + custom-slot enumeration must not repeat per created item). `undefined` = not resolved
-   * yet; `null` = resolved but unavailable (setting off, or IE not installed). See `getIncSetup`.
+   * Resolved Incremental-Everything setup for `makeIncremental`, worked out ONCE per run (the parent
+   * lookup and slot checks must not repeat per created item). `undefined` = not resolved yet; `null` =
+   * resolved but unavailable (setting off, or IE not installed or not running). See `getIncSetup`. The
+   * on-page menu keeps one context for the life of its frame, so it clears this before every Add: a
+   * changed setting, or an IE started since, is then seen.
    */
   incSetup?: IncSetup | null;
 }
@@ -467,15 +469,15 @@ export interface SyncContext {
 /**
  * The once-per-run inputs `makeIncremental` needs: the `incremental` powerup, the closest ancestor
  * folder (Items, else Zotero) that is itself tagged incremental (or undefined), the priority to stamp
- * (inherited from that parent when present, else IE's default), and — for the CUSTOM IE variant — the
- * rem ids of its extra "Rotation" / "First Added" property slots (undefined on the stock variant).
+ * (inherited from that folder when it has one, read as IE reads it, else IE's default; within 0–100), and the two slots only
+ * mo's fork of IE registers: whether it has First Added, and the Rotation to write (the folder's, else
+ * "Default"; undefined when the running IE has no Rotation slot).
  */
 interface IncSetup {
-  pu: PluginRem;
   incParent: PluginRem | undefined;
-  priority: string;
-  rotationSlotId?: string;
-  firstAddedSlotId?: string;
+  priority: number;
+  firstAdded: boolean;
+  rotation?: string;
 }
 
 /** Build a SyncContext: fetch the item-type labels and the collection list once. */
@@ -2225,30 +2227,79 @@ async function writeStatusTagBack(
 }
 
 /**
- * Make a rem an Incremental Everything (IE) "incremental rem" — ONLY when the user's `initIncremental`
- * setting is ON. The SDK has no cross-plugin command/messaging API, so we REPLICATE IE's tagging:
- * add IE's `incremental` powerup + write its priority / nextRepDate / repHist / originalIncDate slots
- * (mirrors IE's `initIncrementalRem`: due today, default priority, a single `madeIncremental` history
- * marker). Idempotent (skips an already-incremental rem so a re-sync can't reset its schedule), skips a
- * rem the user DISMISSED in IE, and is graceful: if IE isn't installed (its powerup code doesn't resolve
- * cross-plugin) it logs + returns. Called for created AND adopted docs.
- * Never throws — a missing/renamed IE slot must not fail the Zotero sync. Codes are IE-internal
- * (see consts.ts `IE`) — undocumented coupling, kept minimal + error-swallowed.
+ * A powerup by code, or undefined when no running plugin registers it. `getPowerupByCode` THROWS
+ * ("Cannot find powerup") then — it does not answer undefined as its type says, even though the
+ * powerup's rems stay in the KB (found in Remwise, 2026-11-24: its `findPowerup`).
  */
+async function findPowerup(plugin: RNPlugin, code: string): Promise<PluginRem | undefined> {
+  try {
+    return (await plugin.powerup.getPowerupByCode(code)) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the running IE registers `slot`, asked by IE's own code. Both slots this is asked about are
+ * VISIBLE in mo's fork, and RemNote answers `getPowerupSlotByCode` for a visible slot; it THROWS for a
+ * hidden slot and for a code the running IE doesn't register (both live, 2026-11-30; IE's own
+ * powerup_slot_compat.ts records the hidden-slot refusal). A lookup that fails for any other reason
+ * answers false too, so the log says a slot was not FOUND, not that it isn't there. Deliberately NOT
+ * looked up by name: the fork's slot rems stay in the KB
+ * after the original IE replaces it, and RemNote silently drops a write to a slot the running IE doesn't
+ * register — a name match there made the log claim First Added and Rotation were written when nothing was.
+ */
+async function hasIeSlot(plugin: RNPlugin, slot: string): Promise<boolean> {
+  try {
+    return !!(await plugin.powerup.getPowerupSlotByCode(IE.powerup, slot));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One of an incremental folder's IE slots as trimmed text, '' when it has none. `getPowerupProperty`
+ * answers UNDEFINED — not '' as its type says — for a slot never set, and the original IE has no
+ * Rotation slot at all; unguarded, a folder tagged incremental without a priority made every enrolment
+ * fail on `.trim()` (found in Remwise, 2026-11-24: its `readIeSlot`). A failed read counts as empty.
+ */
+async function readIeSlot(rem: PluginRem, slot: string): Promise<string> {
+  try {
+    const v = await rem.getPowerupProperty(IE.powerup, slot);
+    return typeof v === 'string' ? v.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+/** Today's daily document as a reference — IE's dates point at it. Asked twice: RemNote makes a missing
+ *  daily doc on the first ask, and IE's code notes two asks at once can leave one answered with nothing. */
+async function todayDocRef(plugin: RNPlugin): Promise<RichTextInterface | undefined> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await new Promise<void>((r) => setTimeout(r, 250));
+    const dailyDoc = await plugin.date.getDailyDoc(new Date());
+    if (dailyDoc) return await plugin.richText.rem(dailyDoc).value();
+  }
+  return undefined;
+}
+
 /**
  * Resolve (once per run, memoized on ctx) the inputs `makeIncremental` needs. Returns null when the
- * `initIncremental` setting is off OR Incremental Everything isn't installed. When a parent folder
- * (Items, else Zotero) is tagged incremental we inherit its priority (the user opted into priority
- * inheritance) and, for the CUSTOM IE variant, locate its "Rotation" / "First Added" property slots
- * by NAME (their codes are unknown to us, so we read/write them by slot-rem id via get/setTagPropertyValue).
+ * `initIncremental` setting is off OR Incremental Everything isn't running — cached too, so a run
+ * without IE says so once instead of failing on every item. When a parent folder (Items, else Zotero) is
+ * tagged incremental, its priority is inherited (the user opted into priority inheritance), and so is
+ * its Rotation unless that is "Default" — as IE's own getInitialPriority / getInitialRotation do. The
+ * priority is read as IE reads one (`parseInt`: "35.5" → 35, "12abc" → 12; no number → the default).
+ * Not followed: IE's own enrolment also looks at CARD priorities (the rem's own, and its ancestors'),
+ * which Remzot doesn't — rare for papers.
  */
 async function getIncSetup(plugin: RNPlugin, ctx: SyncContext, log?: SyncLog): Promise<IncSetup | null> {
   if (ctx.incSetup !== undefined) return ctx.incSetup; // cached (object or null)
   let setup: IncSetup | null = null;
   if (await plugin.settings.getSetting<boolean>(SETTINGS.initIncremental)) {
-    const pu = await plugin.powerup.getPowerupByCode(IE.powerup); // undefined if IE not installed
+    const pu = await findPowerup(plugin, IE.powerup);
     if (!pu) {
-      log?.log('apply', 'Incremental Everything not installed — skipped making items incremental.');
+      log?.log('apply', 'Incremental Everything is not installed or not running — skipped making items incremental.');
     } else {
       // Closest incremental-tagged ancestor of new item docs: Items (their parent), else Zotero (root).
       const itemsRem = await findItemsParent(plugin);
@@ -2257,34 +2308,32 @@ async function getIncSetup(plugin: RNPlugin, ctx: SyncContext, log?: SyncLog): P
       if (itemsRem && (await itemsRem.hasPowerup(IE.powerup))) incParent = itemsRem;
       else if (rootRem && (await rootRem.hasPowerup(IE.powerup))) incParent = rootRem;
 
-      let priority = String(IE.defaultPriority);
-      let rotationSlotId: string | undefined;
-      let firstAddedSlotId: string | undefined;
+      // mo's fork of IE registers two more slots; checked by IE's own codes, written only if there.
+      const firstAdded = await hasIeSlot(plugin, IE.firstAddedSlot);
+      const hasRotation = await hasIeSlot(plugin, IE.rotationSlot);
+      let priority: number = IE.defaultPriority;
+      let inherited = false;
+      let rotation: string | undefined = hasRotation ? IE.defaultRotation : undefined;
       if (incParent) {
-        const inherited = (await incParent.getPowerupProperty(IE.powerup, IE.prioritySlot)).trim();
-        if (inherited) priority = inherited; // inherit the folder's priority
-        // Detect the custom IE variant by its extra property slots (matched by display NAME, since the
-        // custom plugin's slot CODES are unknown). Prefer isPowerupSlot children but fall back to any
-        // same-named child (a powerup's property rems don't always report as slots — same lesson as the
-        // migration's oldSlotIds).
-        const slotByName = new Map<string, string>();
-        const anyByName = new Map<string, string>();
-        for (const child of await pu.getChildrenRem()) {
-          const nm = (await safeRichTextToString(plugin, child.text)).trim().toLowerCase();
-          if (!nm) continue;
-          if (!anyByName.has(nm)) anyByName.set(nm, child._id);
-          if (await child.isPowerupSlot()) slotByName.set(nm, child._id);
+        // Read as IE reads a priority (parseInt: "35.5" → 35, "12abc" → 12); text with no number leaves
+        // the default. IE keeps priorities within 0–100 (a history marker outside it makes IE drop the
+        // rem for good), so an inherited value outside it is clamped.
+        const text = await readIeSlot(incParent, IE.prioritySlot);
+        const n = text ? parseInt(text, 10) : NaN;
+        if (Number.isFinite(n)) {
+          priority = Math.min(100, Math.max(0, n));
+          inherited = true;
         }
-        const pickSlot = (n: string): string | undefined => slotByName.get(n) ?? anyByName.get(n);
-        rotationSlotId = pickSlot('rotation');
-        firstAddedSlotId = pickSlot('first added');
+        if (hasRotation) {
+          const r = await readIeSlot(incParent, IE.rotationSlot);
+          if (r && r.toLowerCase() !== IE.defaultRotation.toLowerCase()) rotation = r;
+        }
       }
-      setup = { pu, incParent, priority, rotationSlotId, firstAddedSlotId };
+      setup = { incParent, priority, firstAdded, rotation };
       log?.log(
         'apply',
-        `Incremental setup: parent=${incParent ? 'tagged' : 'none'}, priority=${priority}, customSlots=${
-          rotationSlotId && firstAddedSlotId ? 'Rotation+FirstAdded' : 'none'
-        }.`
+        `Incremental setup: parent=${incParent ? 'tagged' : 'none'}, priority=${priority}${inherited ? ' (inherited)' : ''}, ` +
+          `rotation=${rotation ?? '(no Rotation slot found)'}, first added=${firstAdded ? 'today' : '(no First Added slot found)'}.`
       );
     }
   }
@@ -2292,7 +2341,20 @@ async function getIncSetup(plugin: RNPlugin, ctx: SyncContext, log?: SyncLog): P
   return setup;
 }
 
-async function makeIncremental(
+/**
+ * Make a rem an Incremental Everything (IE) "incremental rem" — ONLY when the user's `initIncremental`
+ * setting is ON. The SDK has no cross-plugin command/messaging API, so we REPLICATE IE's tagging: add
+ * IE's `incremental` powerup and write the slots IE's `initIncrementalRem` writes, by IE's own codes
+ * (consts.ts `IE`): nextRepDate and originalIncDate = today's daily doc, the priority, a single
+ * `madeIncremental` history marker, and on mo's fork First Added = today and the Rotation. Not
+ * identical to IE's own: IE takes its default priority from ITS settings and dates the first review
+ * today + its Initial Interval, which another plugin can't read — Remzot uses 10 (or the folder's) and
+ * today. Idempotent (an already-incremental rem keeps its schedule), skips a rem the user DISMISSED in
+ * IE, and does nothing without IE. The priority is read back after the writes, and an enrolment whose
+ * priority isn't there is undone. Called for created AND adopted docs.
+ * Never throws — enrolment must not fail the Zotero sync; a failure is logged.
+ */
+export async function makeIncremental( // exported for scripts/ie-unit.ts
   plugin: RNPlugin,
   rem: PluginRem,
   ctx: SyncContext,
@@ -2300,41 +2362,77 @@ async function makeIncremental(
 ): Promise<void> {
   try {
     if (await rem.hasPowerup(IE.powerup)) return; // already incremental — don't reset its schedule
-    const setup = await getIncSetup(plugin, ctx, log); // null = setting off or IE not installed
+    const setup = await getIncSetup(plugin, ctx, log); // null = setting off, or IE not running
     if (!setup) return;
     // Dismissed from IE's queue by the user: leave it out. Can only happen on ADOPT (an existing doc).
-    // Checked only past the gate above: without IE the `dismissed` code does not resolve and throws.
+    // (`hasPowerup` of a code no running plugin registers answers false; it doesn't throw.)
     if (await rem.hasPowerup(IE.dismissedPowerup)) return;
+    // The daily doc FIRST: IE won't make a rem incremental without one, and the bare powerup would read
+    // as "already incremental" above from then on.
+    const dateRef = await todayDocRef(plugin);
+    if (!dateRef) {
+      log?.log('apply', "Not made incremental: today's daily document could not be read.");
+      return;
+    }
     await rem.addPowerup(IE.powerup);
-    // nextRepDate + originalIncDate = today, as a daily-doc reference (IE's getDailyDocReferenceForDate).
-    const dailyDoc = await plugin.date.getDailyDoc(new Date());
-    const dateRef = dailyDoc ? await plugin.richText.rem(dailyDoc).value() : undefined;
-    if (dateRef) {
+    try {
       await rem.setPowerupProperty(IE.powerup, IE.nextRepDateSlot, dateRef);
       await rem.setPowerupProperty(IE.powerup, IE.originalIncDateSlot, dateRef);
+      await rem.setPowerupProperty(IE.powerup, IE.prioritySlot, [String(setup.priority)]);
+      // repHist: a single 'madeIncremental' marker, the entry IE's scheduler counts reps from, with the
+      // fields IE's own initIncrementalRem gives it: the interval (0 — the first review is today) and
+      // nextRepMs, the date IE falls back on when it can't read the Next Rep Date reference.
+      const now = Date.now();
+      const marker = { date: now, scheduled: now, eventType: 'madeIncremental', priority: setup.priority, interval: 0, nextRepMs: now };
+      await rem.setPowerupProperty(IE.powerup, IE.repHistSlot, [JSON.stringify([marker])]);
+      // RemNote drops a write to a slot the running IE doesn't register WITHOUT a word (live, 2026-11-30), so
+      // read the priority back: nothing there means IE didn't take the enrolment, and it is undone below. A
+      // read that fails proves nothing either way, and the enrolment stands.
+      let back: unknown;
+      let readBack = true;
+      try {
+        back = await rem.getPowerupProperty(IE.powerup, IE.prioritySlot);
+      } catch (err) {
+        readBack = false;
+        log?.log('apply', `  the priority could not be read back to check it (${errMsg(err)}); kept.`);
+      }
+      if (readBack && (typeof back !== 'string' || !back.trim())) {
+        throw new Error('the priority did not stick (read back as nothing)');
+      }
+    } catch (err) {
+      // Take the powerup off again, so a half-made enrolment doesn't pass for a finished one.
+      try {
+        await rem.removePowerup(IE.powerup);
+      } catch (undoErr) {
+        log?.log('apply', `  could NOT take the half-written Incremental powerup off again (${errMsg(undoErr)}).`);
+      }
+      throw err;
     }
-    // Priority: inherited from the tagged parent folder when present, else IE's default.
-    await rem.setPowerupProperty(IE.powerup, IE.prioritySlot, [setup.priority]);
-    // `|| default` turned an inherited priority of 0 into 10; only a NON-number falls back.
-    const parsedPriority = Number(setup.priority);
-    const priorityNum = Number.isFinite(parsedPriority) ? parsedPriority : IE.defaultPriority;
-    // repHist: a single 'madeIncremental' marker — the exact shape IE's scheduler counts reps from.
-    const marker = { date: Date.now(), scheduled: Date.now(), eventType: 'madeIncremental', priority: priorityNum };
-    await rem.setPowerupProperty(IE.powerup, IE.repHistSlot, [JSON.stringify([marker])]);
-    // CUSTOM IE variant + a tagged parent folder → inherit the folder's Rotation and stamp First
-    // Added = today (read/written by slot-rem id since the custom plugin's slot codes are unknown).
-    if (setup.incParent && setup.rotationSlotId && setup.firstAddedSlotId) {
-      const rotation = await setup.incParent.getTagPropertyValue(setup.rotationSlotId);
-      await rem.setTagPropertyValue(setup.rotationSlotId, rotation);
-      if (dateRef) await rem.setTagPropertyValue(setup.firstAddedSlotId, dateRef);
+    // mo's fork only, each on its own: the enrolment stands without them (IE then shows First Added as
+    // the day the rem was made incremental, and an empty Rotation as the default). A slot that refuses a
+    // write is not tried again this run (setup is shared by the run's items).
+    const extras: string[] = [];
+    if (setup.firstAdded) {
+      try {
+        await rem.setPowerupProperty(IE.powerup, IE.firstAddedSlot, dateRef);
+        extras.push('First Added today');
+      } catch (err) {
+        setup.firstAdded = false;
+        log?.log('apply', `  First Added not written (${errMsg(err)}); not tried again this run.`);
+      }
     }
-    log?.log(
-      'apply',
-      `Made the item incremental (priority ${setup.priority}${setup.incParent ? ' inherited' : ''}` +
-        `${setup.incParent && setup.rotationSlotId ? ' +Rotation/FirstAdded' : ''}).`
-    );
+    if (setup.rotation !== undefined) {
+      try {
+        await rem.setPowerupProperty(IE.powerup, IE.rotationSlot, [setup.rotation]);
+        extras.push(`Rotation ${setup.rotation}`);
+      } catch (err) {
+        setup.rotation = undefined;
+        log?.log('apply', `  Rotation not written (${errMsg(err)}); not tried again this run.`);
+      }
+    }
+    log?.log('apply', `Made the item incremental (priority ${setup.priority}${extras.length ? ', ' + extras.join(', ') : ''}).`);
   } catch (err) {
-    log?.log('apply', `Incremental-init failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+    log?.log('apply', `Incremental-init failed (non-fatal): ${errMsg(err)}`);
   }
 }
 
@@ -2348,7 +2446,9 @@ async function makeIncremental(
  * The VERSION is stamped LAST (R-006). Until it is there the doc counts as unfinished, and the next
  * preview offers it under Will match to be finished — so a run cut short (an error, a crashed popup)
  * can no longer leave a keyed doc without its Status, abstract or Incremental enrolment that no later
- * sync completes. Returns the status tag-back outcome for the caller's counters.
+ * sync completes. An enrolment that FAILS is another matter: `makeIncremental` only logs it, the doc is
+ * finished all the same, and it is not tried again (R-058). Returns the status tag-back outcome for the
+ * caller's counters.
  */
 async function finishItemDoc(
   plugin: RNPlugin,

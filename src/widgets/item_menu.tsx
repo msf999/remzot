@@ -1439,9 +1439,12 @@ function ItemMenu() {
         data.lastSyncedAt ? `Last synced ${new Date(Number(data.lastSyncedAt)).toLocaleString()}` : 'Never synced'
       }. Click to pull metadata from Zotero and push your Status/Rating/Tags back.`;
 
-  // Build the SyncContext for Add once per session (item types + collections rarely change).
+  // Build the SyncContext for Add once per frame (item types + collections rarely change). Its Incremental
+  // setup is worked out again for every action, though: this frame outlives a change of the "Make new
+  // items Incremental" setting, and Incremental Everything starting or stopping (review of R-059).
   const getCtx = async (): Promise<SyncContext> => {
     if (!ctxRef.current) ctxRef.current = await buildSyncContext(plugin);
+    ctxRef.current.incSetup = undefined;
     return ctxRef.current;
   };
 
