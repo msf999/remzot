@@ -2,7 +2,7 @@
  * Remnote notes -> Zotero child-note serialization.
  *
  * ONE-WAY, Remnote -> Zotero (like tags). The layout follows the Markdown mirror at
- * /Volumes/extSSD/Projects/knowledge-bases/Remnote (READER_CONTRACT v7): first line is the
+ * /Volumes/extSSD/Projects/Remnote-plugins/remnote-offline (READER_CONTRACT v7): first line is the
  * citekey hyperlinked to the doc's RemNote deep link, body bullets nested 2 spaces per level,
  * headings as #/##/###, todos as [ ]/[x], portals as "Query/portal:", and a trailing
  * "Referenced by" section. Per mo's decisions (2026-09-01): entire body verbatim (abstract
@@ -139,8 +139,12 @@ export const resolveRemnoteFileUrl = (url: string): string =>
     ? REMNOTE_S3_BASE + url.slice(REMNOTE_FILE_PREFIX.length)
     : url;
 
-/** Resolves a rem reference id to its display name. Async because it may hit the host. */
-export type RefResolver = (remId: string) => Promise<string>;
+/**
+ * Resolves a rem reference id to its display name. Async because it may hit the host. `el` is the
+ * reference element itself, so a resolver can tell a DELETED target (`deletedRefText`) from one it
+ * merely couldn't read.
+ */
+export type RefResolver = (remId: string, el?: any) => Promise<string>;
 
 /**
  * What RemNote shows for a reference that carries an alias: the alias's text. `fallback` resolves
@@ -156,6 +160,8 @@ export interface PlainOptions {
    * included, and no cloze marks — so `buildNoteForDoc` can reproduce the hashes of older notes.
    */
   legacy?: boolean;
+  /** Whether a reference's target was not found this run (the resolver records it). See `deletedRefText`. */
+  gone?: (remId: string) => boolean;
 }
 
 /** Options for the HTML rendering. HTML is never hashed, so these lookups can't move a note. */
@@ -167,13 +173,60 @@ export interface HtmlOptions {
   linkUrl?: (remId: string) => Promise<string | undefined>;
   /** A referenced rem's own highlight — RemNote shows references to PDF highlights in it. Rich pass only. */
   refHighlight?: (remId: string) => Promise<string | undefined>;
+  /** As in `PlainOptions`. */
+  gone?: (remId: string) => boolean;
+}
+
+/** Options for `collectBody`: the HTML options, plus where to report what could not be read. */
+export interface CollectOptions extends HtmlOptions {
+  /**
+   * Called for every part of the body that RemNote could not hand over: a bullet a rem lists as its
+   * child that came back from no read, or the whole subtree when `getDescendants` fails. The lines
+   * are then MISSING from the build, so the caller must not push it (R-034, R-062).
+   */
+  missing?: (remId: string) => void;
 }
 
 const isAliased = (el: any): boolean => typeof el.aliasId === 'string' && !!el.aliasId && el.aliasId !== el._id;
 
 /** A reference as RemNote shows it: its alias when it carries one, else the target's name. */
 const refText = (el: any, ref: RefResolver, alias?: AliasResolver): Promise<string> =>
-  alias && isAliased(el) ? alias(el, ref) : ref(el._id);
+  alias && isAliased(el) ? alias(el, ref) : ref(el._id, el);
+
+/** What RemNote writes before the text of a reference whose rem was deleted. */
+const DELETED_BULLET = 'Deleted Bullet';
+
+/**
+ * The text RemNote keeps on a reference whose rem was DELETED — `textOfDeletedRem`, the rem's text
+ * after its ancestors' (" | "-joined) — or undefined when the element carries none. RemNote draws
+ * such a reference as "*Deleted Bullet*: <that text>" once the rem can't be found (its reference
+ * component); a missing rem WITHOUT this text is drawn as "Missing Bullet", and Remzot can't tell that
+ * from a read that failed, so it stays unreadable (R-034). RemNote never clears the text when the rem
+ * is restored, so it counts only when the target is really gone.
+ */
+export const deletedRefText = (el: any): string | undefined =>
+  el && typeof el === 'object' && Array.isArray(el.textOfDeletedRem)
+    ? plainNameText(el.textOfDeletedRem).trim()
+    : undefined;
+
+/** The deleted rem's text when `el` is a reference RemNote would draw as deleted, else undefined. */
+const deletedTarget = (el: any, gone?: (remId: string) => boolean): string | undefined => {
+  const t = deletedRefText(el);
+  return t !== undefined && !!gone?.(el._id) ? t : undefined;
+};
+
+/** The reference element when a text is nothing but one reference (blank strings aside), else undefined. */
+const soleReference = (rt: unknown): any | undefined => {
+  if (!Array.isArray(rt)) return undefined;
+  const parts = rt.filter((el) => !(typeof el === 'string' && !el.trim()));
+  return parts.length === 1 && (parts[0] as any)?.i === 'q' && typeof (parts[0] as any)._id === 'string'
+    ? parts[0]
+    : undefined;
+};
+
+/** Does a rich text hold anything — a non-blank string or any element? */
+const hasContent = (rt: unknown): boolean =>
+  Array.isArray(rt) && rt.some((el) => (typeof el === 'string' ? !!el.trim() : !!el));
 
 /**
  * Clozes in RemNote's own `{{…}}` syntax. One cloze can span several runs (a bold word inside it),
@@ -220,11 +273,22 @@ export const richTextToPlain = async (
       case 'm':
         out.push(el.text ?? '');
         break;
-      case 'q':
+      case 'q': {
+        // Before 2026-11-06 every reference was its target's name — '' for one that can't be found.
+        if (opts.legacy) {
+          out.push(await ref(el._id, el));
+          break;
+        }
         // A pin is drawn as 📌 after the text it was copied from — not as that text a second time.
-        if (opts.legacy) out.push(await ref(el._id));
-        else out.push(el.pin ? PIN : await refText(el, ref, opts.alias));
+        if (el.pin) {
+          out.push(PIN);
+          break;
+        }
+        const name = await refText(el, ref, opts.alias);
+        const deleted = name ? undefined : deletedTarget(el, opts.gone);
+        out.push(deleted === undefined ? name : `${DELETED_BULLET}: ${deleted}`.trim());
         break;
+      }
       case 'x':
         out.push(`$${el.text ?? ''}$`);
         break;
@@ -306,6 +370,12 @@ export const richTextToHtml = async (
         continue;
       }
       const name = await refText(el, ref, opts.alias);
+      const deleted = name ? undefined : deletedTarget(el, opts.gone);
+      if (deleted !== undefined) {
+        // As RemNote draws it — and with no link: the rem it would open is gone.
+        out.push(`<em>${DELETED_BULLET}</em>:${deleted ? ` ${escapeHtml(deleted)}` : ''}`);
+        continue;
+      }
       let piece = escapeHtml(name);
       const href = name ? opts.remLink?.(el._id, name) : undefined;
       if (href) piece = `<a href="${escapeHtml(href)}">${piece}</a>`;
@@ -452,6 +522,14 @@ export const isPropertyRem = async (rem: AnyRem): Promise<boolean> => {
  * hashed `text` takes the back with a plain → (direction, highlight and tags are HTML only, like
  * headings and todos). `legacyText` is the line as older notes had it. A line comes back if either
  * text is non-empty, or it is not a plain bullet; the caller picks per format.
+ *
+ * Below the top level the walk follows `getDescendants()` — RemNote's complete answer, in document
+ * order — and never a rem's own `children` list alone: RemNote fills that list only for rems it has
+ * loaded this session, so in a fresh session it comes back EMPTY and every nested line was lost (all
+ * 316 rewrites of mo's main account's first 0.6.2 preview, 2026-12-01; R-062). Anything a rem lists
+ * that no read returned goes to `opts.missing`. A top-level row holding nothing but a reference to a
+ * deleted rem — a deleted property's row — is left out, as notes before 0.6.3 had it; what lies under
+ * it is kept.
  */
 export const collectBody = async (
   plugin: RNPlugin,
@@ -459,26 +537,107 @@ export const collectBody = async (
   ref: RefResolver,
   rich: boolean,
   refHidden: RefResolver = ref,
-  opts: HtmlOptions = {}
+  opts: CollectOptions = {}
 ): Promise<NoteLine[]> => {
-  const children: AnyRem[] = await swallow(doc.getChildrenRem(), []);
+  let children: AnyRem[];
+  try {
+    children = (await doc.getChildrenRem()) ?? [];
+  } catch {
+    // Nothing of the body can be known — and a body is never assumed empty.
+    opts.missing?.(doc._id);
+    return [];
+  }
   const roots: AnyRem[] = [];
   for (const c of children) {
     if (!(await isPropertyRem(c))) roots.push(c);
   }
+
+  // One host call gets the whole subtree, in document order (RemNote collects it child list by child
+  // list, then reads each rem, leaving out any read that fails). Each RemObject carries its true `parent`,
+  // which is what the walk follows.
+  let all: AnyRem[] = [];
+  let descendantsRead = true;
+  try {
+    all = (await doc.getDescendants()) ?? [];
+  } catch {
+    // Nothing below the top level can be known — and a body is never assumed flat.
+    descendantsRead = false;
+    opts.missing?.(doc._id);
+  }
+  const byId = new Map<string, AnyRem>();
+  const kidsOf = new Map<string, AnyRem[]>();
+  for (const r of all) {
+    if (!r?._id) continue;
+    byId.set(r._id, r);
+    if (typeof r.parent === 'string') {
+      const list = kidsOf.get(r.parent);
+      if (list) list.push(r);
+      else kidsOf.set(r.parent, [r]);
+    }
+  }
+  // The reads must agree, since RemNote drops a rem whose read fails without a word. getDescendants() starts
+  // from the same child list as getChildrenRem(): a top-level rem one returned and the other didn't — or one
+  // the doc's own list names that neither did — means part of the body is missing. So does a rem whose
+  // parent no read returned. (A missing bullet with nothing under it, in a session where RemNote hasn't
+  // loaded the doc, leaves no trace: the mass-rewrite guard covers that.)
+  const childIds = new Set(children.map((c) => c?._id));
+  if (descendantsRead) {
+    for (const r of roots) if (r?._id && !byId.has(r._id)) opts.missing?.(r._id);
+    for (const r of kidsOf.get(doc._id) ?? []) if (!childIds.has(r._id) && !(await isPropertyRem(r))) opts.missing?.(r._id);
+    for (const r of all)
+      if (r?._id && typeof r.parent === 'string' && r.parent !== doc._id && !byId.has(r.parent)) opts.missing?.(r.parent);
+  }
+  for (const id of Array.isArray(doc.children) ? (doc.children as string[]) : []) {
+    if (childIds.has(id) || byId.has(id)) continue;
+    // Only a rem that is still the doc's child counts: the list is a cache, and may name one since moved.
+    const r = await swallow(Promise.resolve(plugin.rem.findOne(id)), undefined as AnyRem);
+    if (r?.parent === doc._id && !(await isPropertyRem(r))) opts.missing?.(id);
+  }
   if (!roots.length) return [];
 
-  // One host call gets the whole subtree; every RemObject already carries text/parent/children.
-  const all: AnyRem[] = await swallow(doc.getDescendants(), []);
-  const byId = new Map<string, AnyRem>();
-  for (const r of all) if (r?._id) byId.set(r._id, r);
-  for (const r of roots) if (r?._id) byId.set(r._id, r);
+  /** A portal's kind, read once: RemNote's search portal, another portal, or unknown (the read failed). */
+  const portalKinds = new Map<string, 'search' | 'other' | 'unknown'>();
+  const portalKind = async (rem: AnyRem): Promise<'search' | 'other' | 'unknown'> => {
+    let kind = portalKinds.get(rem._id);
+    if (kind) return kind;
+    try {
+      kind = (await rem.getPortalType?.()) === PORTAL_TYPE.SEARCH_PORTAL ? 'search' : 'other';
+    } catch {
+      kind = 'unknown';
+    }
+    portalKinds.set(rem._id, kind);
+    return kind;
+  };
+
+  /**
+   * A rem's children in document order. Those `getDescendants()` returned under it, less the search
+   * portals a rem's own `children` list never names (the walk never went into them); then anything that
+   * list names which no read returned — reported missing, except inside a hidden portal (never pushed).
+   */
+  const childrenOf = async (rem: AnyRem, hidden: boolean): Promise<AnyRem[]> => {
+    const listed: string[] = Array.isArray(rem.children) ? rem.children : [];
+    const listedSet = new Set(listed);
+    const found = kidsOf.get(rem._id) ?? [];
+    const out: AnyRem[] = [];
+    for (const k of found) {
+      if (!listedSet.has(k._id) && k?.type === RemType.PORTAL && (await portalKind(k)) === 'search') continue;
+      out.push(k);
+    }
+    const foundIds = new Set(found.map((k) => k._id));
+    for (const id of listed) {
+      if (foundIds.has(id)) continue;
+      const k = byId.get(id);
+      if (k) out.push(k);
+      else if (!hidden) opts.missing?.(id);
+    }
+    return out;
+  };
 
   const lines: NoteLine[] = [];
   const seen = new Set<string>();
   // The cheap pass makes no lookups beyond names and aliases; the rich pass may follow links and
   // read the highlight colour of what a reference points at.
-  const htmlOpts: HtmlOptions = rich ? opts : { alias: opts.alias, remLink: opts.remLink };
+  const htmlOpts: HtmlOptions = rich ? opts : { alias: opts.alias, remLink: opts.remLink, gone: opts.gone };
   const tagCache = new Map<string, string | null>(); // tag id → its chip label, or null for a powerup
 
   /** A rem's user tags as RemNote's grey chips. Powerups (Todo, Header, PDF Highlight…) never show as chips. */
@@ -501,20 +660,49 @@ export const collectBody = async (
     return chips.join(' ');
   };
 
-  const walk = async (rem: AnyRem, depth: number, underHidden: boolean): Promise<void> => {
+  const walk = async (rem: AnyRem, depth: number, underHidden: boolean, isRoot: boolean): Promise<void> => {
     if (!rem?._id || seen.has(rem._id)) return;
     seen.add(rem._id);
 
-    // RemNote's hidden References portal is still walked — flagged, never pushed — so the hash a
-    // note carried before these were skipped can be reproduced (see `buildNoteForDoc`).
-    const hidden = underHidden || (await isSearchPortal(rem));
+    // RemNote's hidden References portal — and any search portal — is still walked, flagged, never pushed,
+    // so the hash a note carried before these were skipped can be reproduced (see `buildNoteForDoc`). A
+    // portal whose kind can't be read might be one: the note is held rather than risk pushing it.
+    let hidden = underHidden;
+    if (!hidden && rem.type === RemType.PORTAL) {
+      const kind = await portalKind(rem);
+      if (kind === 'unknown') {
+        opts.missing?.(rem._id);
+        return;
+      }
+      hidden = kind === 'search';
+    }
     const resolve = hidden ? refHidden : ref;
-    const front = (await richTextToPlain(rem.text, resolve, { alias: opts.alias })).trim();
-    let html = (await richTextToHtml(rem.text, resolve, htmlOpts)).trim();
+    // A row holding nothing but a reference to a rem that is gone is the row of a property that no longer
+    // exists (R-062) when RemNote marked the reference as deleted (any depth: 9,229 top-level rows of a deleted
+    // template in mo's paper docs, and 18 nested rows of two others) or, at the top level, when it has a
+    // value (245 rows pointing at rems that never existed). It is left out, as every note before 0.6.3 had
+    // it (its front read ''), its lookup not counted as unreadable; what lies under it is kept. A top-level
+    // row of that shape whose target exists has no value in mo's library (1,604 rows, all references to
+    // highlights), so a failed read of one is still held back.
+    const soleRef = !hidden ? soleReference(rem.text) : undefined;
+    let orphanRow = false;
+    if (soleRef && isRoot && rem.type !== RemType.PORTAL && hasContent(rem.backText)) {
+      // Decided on this lookup alone: `gone` follows the latest read of each target.
+      await refHidden(soleRef._id, soleRef);
+      orphanRow = !!opts.gone?.(soleRef._id);
+    }
+    const front = orphanRow
+      ? ''
+      : (await richTextToPlain(rem.text, resolve, { alias: opts.alias, gone: opts.gone })).trim();
+    if (!orphanRow && soleRef && deletedTarget(soleRef, opts.gone) !== undefined) orphanRow = true;
+    let html = orphanRow ? '' : (await richTextToHtml(rem.text, resolve, htmlOpts)).trim();
     // A flashcard shows its back after an arrow; a concept's front in bold, a descriptor's in italic.
-    const backRt = rem.type !== RemType.PORTAL && Array.isArray(rem.backText) && rem.backText.length ? rem.backText : undefined;
-    const back = backRt ? (await richTextToPlain(backRt, resolve, { alias: opts.alias })).trim() : '';
-    const text = back ? `${front} ${ARROW.forward} ${back}`.trim() : front;
+    const backRt =
+      !orphanRow && rem.type !== RemType.PORTAL && Array.isArray(rem.backText) && rem.backText.length
+        ? rem.backText
+        : undefined;
+    const back = backRt ? (await richTextToPlain(backRt, resolve, { alias: opts.alias, gone: opts.gone })).trim() : '';
+    const text = orphanRow ? '' : back ? `${front} ${ARROW.forward} ${back}`.trim() : front;
     if (back) {
       if (rem.type === RemType.CONCEPT) html = `<strong>${html}</strong>`;
       else if (rem.type === RemType.DESCRIPTOR) html = `<em>${html}</em>`;
@@ -538,7 +726,7 @@ export const collectBody = async (
 
     if (rem.type === RemType.PORTAL) {
       kind = 'portal';
-    } else if (rich && !hidden) {
+    } else if (rich && !hidden && !orphanRow) {
       if (await swallow(Promise.resolve(rem.isTodo?.()), false)) {
         const st = await swallow(Promise.resolve(rem.getTodoStatus?.()), undefined as any);
         kind = st === 'Finished' ? 'todo-done' : 'todo-open';
@@ -562,14 +750,12 @@ export const collectBody = async (
     // it. That is the mirror's behaviour (remnote_convert.py sets child_depth = 0 for headings),
     // and matching it keeps our hash stable against the reference format.
     const childDepth = kind === 'heading' ? 0 : depth + 1;
-    const kidIds: string[] = rem.children ?? [];
-    for (const id of kidIds) {
-      const kid = byId.get(id);
-      if (kid) await walk(kid, childDepth, hidden);
-    }
+    for (const kid of await childrenOf(rem, hidden)) await walk(kid, childDepth, hidden, false);
   };
 
-  for (const r of roots) await walk(r, 0, false);
+  // The top-level rems as getDescendants() returned them where it did: read after the whole subtree
+  // was, their own `children` lists are the fullest.
+  for (const r of roots) await walk(byId.get(r?._id) ?? r, 0, false, true);
   return lines;
 };
 

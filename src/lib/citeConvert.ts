@@ -214,9 +214,17 @@ export async function scanForCitations(plugin: RNPlugin, paperId: string, rootId
   let remsScanned = 0;
   for (const root of roots) {
     if (seen.has(root._id)) continue;
-    // One host call gets the subtree; each RemObject already carries its text and children.
+    // One host call gets the subtree, in document order; each RemObject carries its text and its true
+    // `parent`. The walk follows `parent`, not a rem's own `children` list, which RemNote leaves EMPTY for
+    // rems it hasn't loaded this session — a collapsed part of the doc, say (Gotchas; R-062).
     const all: PluginRem[] = (await root.getDescendants().catch(() => [] as PluginRem[])) ?? [];
-    const byId = new Map(all.map((r) => [r._id, r] as const));
+    const kidsOf = new Map<string, PluginRem[]>();
+    for (const r of all) {
+      if (typeof r?.parent !== 'string') continue;
+      const list = kidsOf.get(r.parent);
+      if (list) list.push(r);
+      else kidsOf.set(r.parent, [r]);
+    }
     const walk = async (rem: PluginRem): Promise<void> => {
       if (seen.has(rem._id)) return;
       seen.add(rem._id);
@@ -227,10 +235,7 @@ export async function scanForCitations(plugin: RNPlugin, paperId: string, rootId
         ...occurrencesIn(rem._id, 'backText', rem.backText).occurrences,
       ];
       if (occurrences.length) rems.push({ id: rem._id, occurrences });
-      for (const kidId of rem.children ?? []) {
-        const kid = byId.get(kidId);
-        if (kid && kid.parent === rem._id) await walk(kid);
-      }
+      for (const kid of kidsOf.get(rem._id) ?? []) await walk(kid);
     };
     await walk(root);
   }

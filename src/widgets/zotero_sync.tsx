@@ -384,11 +384,11 @@ export const ZoteroSync = () => {
       }
       if (newPlan.notesSuspect) {
         parts.push(
-          `Note pushes look unreliable this run: ${newPlan.notesHeldBack} note(s) were held back because RemNote returned nothing for their linked rems, and ${newPlan.toPushNotes.length} would be pushed — so they are left unticked. Wait a minute and click Get from Zotero again; tick them only if you expected this many.`
+          `Note pushes look unreliable this run: ${newPlan.notesHeldBack} note(s) were held back because RemNote returned nothing for part of their doc, and ${newPlan.toPushNotes.length} would be pushed — so they are left unticked. Wait a minute and click Get from Zotero again; tick them only if you expected this many.`
         );
       } else if (newPlan.notesHeldBack) {
         parts.push(
-          `${newPlan.notesHeldBack} note(s) held back — they link to rems RemNote couldn't read (still loading, or deleted); the Log lists them.`
+          `${newPlan.notesHeldBack} note(s) held back — part of their doc couldn't be read (RemNote still loading, or a link to a missing rem); the Log lists them.`
         );
       }
       // ALL EIGHT categories, or the line contradicts itself: gated on only five of them, a preview

@@ -43,6 +43,7 @@ import {
   type BuiltNote,
   buildNote,
   collectBody,
+  deletedRefText,
   extractNoteHash,
   hashNoteSource,
   isSearchPortal,
@@ -210,11 +211,18 @@ export interface NotePushEntry {
 }
 
 /**
- * A built note plus the body links whose target could not be read (see `buildNoteForDoc`), and
- * `legacyHashes` — the hashes the same content had in the formats Remzot wrote before, newest first,
- * leaving out `hash` itself. Meaningful on the cheap pass, the one whose hash is compared.
+ * A built note plus what could not be read for it (see `buildNoteForDoc`): `unresolved` counts body
+ * links whose target could not be read AND bullets RemNote did not hand over (`missingBullets` of them),
+ * with their ids. And `legacyHashes` — the hashes the same content had in the formats Remzot wrote
+ * before, newest first, leaving out `hash` itself. Meaningful on the cheap pass, the one whose hash is
+ * compared.
  */
-export type NoteBuild = BuiltNote & { unresolved: number; unresolvedIds: string[]; legacyHashes: string[] };
+export type NoteBuild = BuiltNote & {
+  unresolved: number;
+  unresolvedIds: string[];
+  missingBullets: number;
+  legacyHashes: string[];
+};
 
 /** Why a doc has no note to push: no body of the user's, or only the abstract Remzot wrote. */
 export type NoNoteReason = 'empty' | 'abstract-only';
@@ -1453,6 +1461,15 @@ export async function removeRemDeep(
     all = [];
     sized = false;
   }
+  // RemNote leaves out of getDescendants() any rem it fails to read, and that rem's subtree would then go
+  // uncounted. A rem whose parent wasn't returned shows one went missing: size child by child instead.
+  if (sized) {
+    const ids = new Set(all.map((r) => r?._id));
+    sized = all.every((r) => {
+      const parent = (r as unknown as { parent?: string | null })?.parent;
+      return parent === rem._id || (typeof parent === 'string' && ids.has(parent));
+    });
+  }
   // If we could not size the subtree, do NOT assume it is small — an unmeasured bulk remove is
   // exactly what raises RemNote's confirmation dialog, which cannot be answered from a plugin.
   // Fall back to a direct-children walk, which is still bounded.
@@ -1486,10 +1503,21 @@ export async function removeRemDeep(
   );
 
   const byId = new Map<string, PluginRem>();
-  for (const r of all) if (r?._id) byId.set(r._id, r);
+  // Children by each rem's true `parent`, never a rem's own `children` list: RemNote leaves that EMPTY for
+  // a rem it hasn't loaded this session (Gotchas; R-062), and an empty list here would send the whole
+  // subtree to ONE remove() — the bulk delete whose confirmation a plugin can't answer.
+  const kids = new Map<string, string[]>();
+  for (const r of all) {
+    if (!r?._id) continue;
+    byId.set(r._id, r);
+    const parent = (r as unknown as { parent?: string | null }).parent;
+    if (typeof parent !== 'string') continue;
+    const list = kids.get(parent);
+    if (list) list.push(r._id);
+    else kids.set(parent, [r._id]);
+  }
 
-  const kidsOf = (id: string): string[] =>
-    ((byId.get(id) as unknown as { children?: string[] })?.children ?? []).filter((c) => byId.has(c));
+  const kidsOf = (id: string): string[] => kids.get(id) ?? [];
 
   // Memoized subtree sizes; `guard` only breaks a cycle should the graph ever contain one.
   const sizes = new Map<string, number>();
@@ -1522,9 +1550,7 @@ export async function removeRemDeep(
     await target.remove(); // childless by now, so a 1-bullet delete
   };
 
-  for (const c of ((rem as unknown as { children?: string[] }).children ?? []).filter((c) =>
-    byId.has(c)
-  )) {
+  for (const c of kidsOf(rem._id)) {
     await removeUnder(c);
   }
   // eslint-disable-next-line no-console
@@ -1543,9 +1569,12 @@ export async function removeRemDeep(
  * items actually being pushed — with `hashOverride` carrying the cheap hash forward so the marker
  * stays comparable run to run.
  *
- * `unresolved` counts body links whose target could not be read (findOne found nothing or threw).
- * Their lines are missing from this build, so a caller must never PUSH a note with `unresolved > 0`
- * (R-034). Exported for the dev test hook.
+ * `unresolved` counts body links whose target could not be read (findOne found nothing or threw), and
+ * bullets RemNote did not hand over (see `collectBody`). Their lines are missing from this build, so a
+ * caller must never PUSH a note with `unresolved > 0` (R-034) — and such a build is never null either:
+ * a body read in part is not known to be empty. A link whose target is gone but which RemNote marked as
+ * pointing at a DELETED rem is not unreadable: it is drawn as RemNote draws it (R-062, `deletedRefText`).
+ * Exported for the dev test hook.
  *
  * RemNote's hidden References portal is left out of the note and of "Referenced by" (R-031), but
  * still read, so `legacyHashes` can tell a stored note that differs from this one only in format.
@@ -1562,6 +1591,9 @@ export async function buildNoteForDoc(
   why?: { reason?: NoNoteReason }
 ): Promise<NoteBuild | null> {
   const unresolved = new Set<string>();
+  const missing = new Set<string>();
+  // Targets not found this build. One that RemNote marked as deleted is drawn as deleted (R-062).
+  const gone = new Set<string>();
   const lookup = async (id: string): Promise<string | null> => {
     try {
       return await readRefName(plugin, ctx, id);
@@ -1569,13 +1601,25 @@ export async function buildNoteForDoc(
       return null;
     }
   };
-  const ref = async (id: string): Promise<string> => {
-    const found = await lookup(id);
-    if (found === null) unresolved.add(id);
+  // `gone` follows the LATEST read of each target, so one failed lookup doesn't decide later ones.
+  const note = (id: string, found: string | null) => {
+    if (found === null) gone.add(id);
+    else gone.delete(id);
+  };
+  const ref = async (id: string, el?: unknown): Promise<string> => {
+    let found = await lookup(id);
+    // RemNote keeps the deleted mark after a restore: take a marked reference for deleted on a second miss only.
+    if (found === null && deletedRefText(el) !== undefined) found = await lookup(id);
+    note(id, found);
+    if (found === null && deletedRefText(el) === undefined) unresolved.add(id);
     return found ?? '';
   };
   // A link inside the hidden portal is never pushed, so an unreadable one must not hold a note back.
-  const refHidden = async (id: string): Promise<string> => (await lookup(id)) ?? '';
+  const refHidden = async (id: string): Promise<string> => {
+    const found = await lookup(id);
+    note(id, found);
+    return found ?? '';
+  };
   // An aliased reference shows its alias in RemNote ("Abstract" for a highlight that reads "The
   // inconclusiv"). The alias rem itself can't be fetched — `findOne` answers nothing for it and
   // `getAliases` hands back no ids — but RemNote's own rendering of the reference names it: one call per
@@ -1584,13 +1628,24 @@ export async function buildNoteForDoc(
     const key = `alias~${el._id}~${el.aliasId}`;
     const cached = ctx.refNameCache.get(key);
     if (cached !== undefined) return cached;
+    // RemNote answers an alias's text only once the rem it belongs to is loaded: in a session that hasn't
+    // loaded it, toString gives '' however often it is asked, and the target's own text stood in for the
+    // alias (4 of 86 papers with aliases, in the throwaway, 2026-12-01). Looking the target up loads it.
+    const aliasText = async (): Promise<string> => {
+      try {
+        return (await plugin.richText.toString([{ i: 'q', _id: el._id, aliasId: el.aliasId } as any])).trim();
+      } catch {
+        return '';
+      }
+    };
     let shown = '';
-    try {
-      shown = (await plugin.richText.toString([{ i: 'q', _id: el._id, aliasId: el.aliasId } as any])).trim();
-    } catch {
-      shown = '';
+    if ((await lookup(el._id)) !== null) shown = await aliasText();
+    if (!shown) {
+      const name = await fallback(el._id, el);
+      // The fallback read the target again; if that read found it, RemNote can answer the alias now.
+      if (!gone.has(el._id)) shown = await aliasText();
+      if (!shown) return name;
     }
-    if (!shown) return fallback(el._id);
     ctx.refNameCache.set(key, shown);
     return shown;
   };
@@ -1621,10 +1676,15 @@ export async function buildNoteForDoc(
   const all = await collectBody(plugin, doc, ref, rich, refHidden, {
     alias,
     remLink,
+    gone: (id) => gone.has(id),
+    missing: (id) => missing.add(id),
     ...(rich ? { linkUrl, refHighlight } : {}),
   });
   const lines = all.filter((l) => !l.hidden && (l.text || l.kind !== 'bullet'));
-  if (!lines.length) {
+  // Whatever could not be read may be the user's — so a body read in part is never called empty or
+  // abstract-only (that would offer its note for the trash); the build comes back held instead.
+  const partial = unresolved.size > 0 || missing.size > 0;
+  if (!lines.length && !partial) {
     if (why) why.reason = 'empty';
     return null;
   }
@@ -1633,7 +1693,7 @@ export async function buildNoteForDoc(
   // would just echo the item's field back at it. Only user-written content earns a note. (A note that
   // was pushed for such a doc earlier is offered for the Zotero trash instead — R-031.)
   const abs = (abstract ?? '').trim();
-  if (abs && lines.length === 1 && lines[0].kind === 'bullet' && lines[0].text.trim() === abs) {
+  if (!partial && abs && lines.length === 1 && lines[0].kind === 'bullet' && lines[0].text.trim() === abs) {
     if (why) why.reason = 'abstract-only';
     return null;
   }
@@ -1687,7 +1747,23 @@ export async function buildNoteForDoc(
       renderMarkdown({ ...src, lines: v027, referencedBy: [...referencedBy, ...hiddenBacklinks].sort(byName) }, true)
     ),
   ].filter((h, i, a) => h !== built.hash && a.indexOf(h) === i);
-  return { ...built, unresolved: unresolved.size, unresolvedIds: [...unresolved], legacyHashes };
+  return {
+    ...built,
+    unresolved: unresolved.size + missing.size,
+    unresolvedIds: [...unresolved, ...missing],
+    missingBullets: missing.size,
+    legacyHashes,
+  };
+}
+
+/** Why a note was held back, in words: unreadable links, bullets RemNote did not hand over, or both. */
+function heldBackWhy(b: Pick<NoteBuild, 'unresolved' | 'missingBullets'>): string {
+  const links = b.unresolved - b.missingBullets;
+  const parts: string[] = [];
+  if (links) parts.push(`${links} linked rem${links === 1 ? '' : 's'} could not be read`);
+  if (b.missingBullets)
+    parts.push(`${b.missingBullets} part${b.missingBullets === 1 ? '' : 's'} of the doc did not come back from RemNote`);
+  return parts.join(', and ') || 'part of it could not be read';
 }
 
 /**
@@ -1957,7 +2033,7 @@ export async function computeSyncPlan(
                 log?.log('plan', `  NOTE   "${shown}" read empty once but not on a second read — note left alone.`);
               }
             }
-          } else if (!probe.empty) {
+          } else if (!probe.empty || probe.unresolved) {
             const storedHash = existing ? extractNoteHash(existing.note) : null;
             if (storedHash !== probe.hash) {
               // Matching a hash this content had in an older format means the text is unchanged and only
@@ -1968,14 +2044,15 @@ export async function computeSyncPlan(
                 ? probe
                 : (await buildNoteForDoc(plugin, ctx, child, name, true, probe.hash, item.data.abstractNote)) ?? probe;
               if (built.unresolved) {
-                // A linked rem came back empty, so the "difference" may be nothing but its missing
-                // lines — never stage a note read like that (R-034). A link to a DELETED rem keeps
-                // the note held back until the link is removed, hence the ids in the log.
+                // A linked rem or a bullet came back empty, so the "difference" may be nothing but the
+                // missing lines — never stage a note read like that (R-034). A link to a missing rem that
+                // RemNote did not mark as deleted keeps the note held back until the link is removed,
+                // hence the ids in the log.
                 notesHeldBack += 1;
                 if (notesHeldBack <= HELD_LOG_CAP)
                   log?.log(
                     'plan',
-                    `  NOTE   "${shown}" held back — ${built.unresolved} linked rem(s) could not be read (${built.unresolvedIds
+                    `  NOTE   "${shown}" held back — ${heldBackWhy(built)} (${built.unresolvedIds
                       .slice(0, 3)
                       .join(', ')}${built.unresolved > 3 ? ', …' : ''}).`
                   );
@@ -2132,12 +2209,12 @@ export async function computeSyncPlan(
   if (notesSuspect) {
     log?.log(
       'plan',
-      `SAFETY GUARD: ${notesHeldBack} note(s) held back (linked rems could not be read) and ${noteRewrites} of ${existingNotes} existing Zotero notes would be rewritten — note pushes look unreliable this run and are left unticked. Wait a minute and run Get from Zotero again.`
+      `SAFETY GUARD: ${notesHeldBack} note(s) held back (part of their doc could not be read) and ${noteRewrites} of ${existingNotes} existing Zotero notes would be rewritten — note pushes look unreliable this run and are left unticked. Wait a minute and run Get from Zotero again.`
     );
   } else if (notesHeldBack) {
     log?.log(
       'plan',
-      `${notesHeldBack} note(s) held back — a linked rem could not be read (RemNote still loading, or a link to a deleted rem).`
+      `${notesHeldBack} note(s) held back — part of the doc could not be read (RemNote still loading, or a link to a missing rem RemNote did not mark as deleted).`
     );
   }
 
@@ -2982,16 +3059,19 @@ export async function syncSingleItem(
   // changes no text and so does not move the cheap hash). One item = one extra request.
   let notesPushed = false;
   let notesHeld = 0;
+  let notesHeldWhy = '';
   try {
     // Hash from the CHEAP pass so the marker stays comparable with computeSyncPlan's probe —
     // otherwise the per-item Sync stamps a rich-pass hash the bulk detector can never match, and
     // the item re-stages on every subsequent preview.
     const probe = await buildNoteForDoc(plugin, ctx, rem, wantName, false, undefined, item.data.abstractNote);
     const built = await buildNoteForDoc(plugin, ctx, rem, wantName, true, probe?.hash, item.data.abstractNote);
-    notesHeld = Math.max(probe?.unresolved ?? 0, built?.unresolved ?? 0);
-    if (notesHeld) {
+    const heldBuild = (probe?.unresolved ?? 0) >= (built?.unresolved ?? 0) ? probe : built;
+    notesHeld = heldBuild?.unresolved ?? 0;
+    if (heldBuild && notesHeld) {
       // Unconditional push or not, never overwrite the Zotero note with a read that lost lines (R-034).
-      log?.log('apply', `  notes held back — ${notesHeld} linked rem(s) could not be read.`);
+      notesHeldWhy = heldBackWhy(heldBuild);
+      log?.log('apply', `  notes held back — ${notesHeldWhy}.`);
     } else if (built && !built.empty) {
       if (built.tooLong) {
         log?.log('apply', `  notes skipped — ${built.html.length} chars exceeds Zotero's limit.`);
@@ -3022,7 +3102,7 @@ export async function syncSingleItem(
   if (notesPushed) parts.push('pushed notes to Zotero');
   if (notesHeld)
     parts.push(
-      `held back the notes (${notesHeld} linked rem${notesHeld === 1 ? '' : 's'} could not be read — try again in a minute)`
+      `held back the notes (${notesHeldWhy || 'part of the doc could not be read'} — try again in a minute)`
     );
   const message = parts.length
     ? `Synced "${wantName}" — ${parts.join(', ')}.`
