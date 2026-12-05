@@ -221,7 +221,12 @@ export const ZoteroSync = () => {
           rows: plan.toPushTags.map((e) => ({
             id: e.id,
             name: e.name || '(untitled)',
-            detail: e.tags.length ? e.tags.join(', ') : 'no tags',
+            // The set sent (replace-exactly), what it takes out of Zotero, and whether only a Status, Rating or
+            // Tags edit staged it (R-065; review of v0.6.4, finding 7).
+            detail:
+              (e.tags.length ? e.tags.join(', ') : 'no tags') +
+              (e.removes.length ? ` · removes ${e.removes.join(', ')}` : '') +
+              (e.byPropertyEdit ? ' · a property edit' : ''),
           })),
         },
         {
@@ -340,7 +345,8 @@ export const ZoteroSync = () => {
         ...newPlan.toDelete.map((e) => e.id),
         ...newPlan.toUpdate.flatMap((e) => e.changes.map((c) => `${e.id}:${c.field}`)),
         ...newPlan.toMatch.map((e) => e.id),
-        ...newPlan.toPushTags.map((e) => e.id),
+        // So are a suspicious run's tag pushes: many papers' properties didn't come back (R-064 review).
+        ...(newPlan.tagPushesSuspect ? [] : newPlan.toPushTags.map((e) => e.id)),
         // A suspicious run's note pushes start unticked (R-034): applying them could overwrite
         // hundreds of Zotero notes with versions missing lines.
         ...(newPlan.notesSuspect ? [] : newPlan.toPushNotes.map((e) => e.id)),
@@ -391,6 +397,21 @@ export const ZoteroSync = () => {
           `${newPlan.notesHeldBack} note(s) held back — part of their doc couldn't be read (RemNote still loading, or a link to a missing rem); the Log lists them.`
         );
       }
+      if (newPlan.tagPushesSuspect) {
+        parts.push(
+          `Tag pushes look unreliable this run: the Status, Rating and Tags of many papers didn't come back from RemNote, so the ${newPlan.toPushTags.length} tag push(es) are left unticked. Wait a minute and click Get from Zotero again.`
+        );
+      }
+      if (newPlan.tagPushesRemoving) {
+        parts.push(
+          `${newPlan.tagPushesRemoving} of the tag push(es) remove tags Zotero has that RemNote doesn't show — each row names them; untick any you want kept.`
+        );
+      }
+      if (newPlan.tagPushesFromPropertyEdits) {
+        parts.push(
+          `${newPlan.tagPushesFromPropertyEdits} of the ${newPlan.toPushTags.length} tag push(es) are for papers whose Status, Rating or Tags changed since the last sync while the paper itself didn't (an edit made elsewhere, e.g. by another plugin) — each replaces the item's Zotero tags; untick any you don't want.`
+        );
+      }
       if (newPlan.tagPushesHeldBack) {
         parts.push(
           `${newPlan.tagPushesHeldBack} tag push(es) held back — their Status, Rating or Tags couldn't be read (RemNote still loading, or a property with two rows); the Log lists them.`
@@ -406,7 +427,10 @@ export const ZoteroSync = () => {
         newPlan.toPushTags.length === 0 &&
         newPlan.toPushNotes.length === 0 &&
         newPlan.toTrashNotes.length === 0 &&
-        newPlan.toDelete.length === 0
+        newPlan.toDelete.length === 0 &&
+        // …and nothing held back, or the line contradicts itself (review of v0.6.4, finding 6).
+        newPlan.tagPushesHeldBack === 0 &&
+        newPlan.notesHeldBack === 0
       ) {
         parts.push('Everything is already in sync.');
       }

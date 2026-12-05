@@ -117,6 +117,12 @@ export const HIERARCHY = {
 export const STORAGE = {
   /** Epoch-ms timestamp of the last successful Apply (gates local-edit → Zotero push). */
   lastSync: 'lastSyncAt',
+  /**
+   * `{ [remId]: epoch-ms }` — papers whose tag push was held back, or not sent at Apply, with the baseline
+   * they were judged against. An Apply moves `lastSync`; these keep their older baseline, so an edit that
+   * couldn't be pushed is still seen next run (R-065 review, 2026-12-05). Rewritten at the end of each Apply.
+   */
+  pushRecheck: 'pushRecheck',
 } as const;
 
 /** Session-storage keys (per-client, ephemeral). */
