@@ -285,6 +285,11 @@ export interface SyncPlan {
   notesHeldBack: number;
   /** True when this run's note pushes look untrustworthy (many held back, or a mass rewrite) — unticked by default. */
   notesSuspect: boolean;
+  /**
+   * Docs edited since the last sync whose Status, Rating or Tags could not be read — their properties
+   * didn't come back, or one has two rows — so no tag push was staged for them this run (R-064).
+   */
+  tagPushesHeldBack: number;
 }
 
 /**
@@ -472,6 +477,11 @@ export interface SyncContext {
    * changed setting, or an IE started since, is then seen.
    */
   incSetup?: IncSetup | null;
+  /**
+   * The rem ids of the Zotero Item powerup's Status, Rating and Tags properties, looked up once (see
+   * `readUserSlots`). Undefined until the first read; a failed lookup is not kept, so the next doc asks again.
+   */
+  userSlotIds?: Record<UserSlot, string>;
 }
 
 /**
@@ -861,16 +871,122 @@ export interface WriteFieldOpts {
   fields?: ReadonlySet<UpdatableField>;
 }
 
+// ───────────────────────── The user-owned properties: Status, Rating, Tags ─────────────────────────
+
+/** The three properties the user edits in RemNote, which the push sends to Zotero as the item's tags. */
+const USER_SLOTS = [SLOTS.status, SLOTS.rating, SLOTS.tags] as const;
+type UserSlot = (typeof USER_SLOTS)[number];
+const USER_SLOT_NAME: Record<UserSlot, string> = { status: 'Status', rating: 'Rating', tags: 'Tags' };
+
+/** A doc's Status, Rating and Tags as RemNote shows them — or why they could not be read. */
+export type UserSlotsRead =
+  | {
+      ok: true;
+      /** Each property's row value (the row's backText). Absent = no row, which RemNote shows as Empty. */
+      values: Partial<Record<UserSlot, RichTextInterface>>;
+      /** Properties with two or more rows, and how many: not read (absent from `values`). */
+      manyRows: Partial<Record<UserSlot, number>>;
+    }
+  | { ok: false; why: string };
+
+/** Why a property with several rows can't be read, in words; '' when none of `slots` has them. */
+const manyRowsWhy = (r: { manyRows: Partial<Record<UserSlot, number>> }, slots: readonly UserSlot[]): string =>
+  slots
+    .filter((s) => r.manyRows[s])
+    .map((s) => `its ${USER_SLOT_NAME[s]} property has ${r.manyRows[s]} rows`)
+    .join(', ');
+
 /**
- * Whether a doc's Status is EMPTY, or `null` when that can't be told right now. Empty means never
- * set (an unset slot reads as undefined), only whitespace, or a reference to an option with an empty
+ * The rem ids of the three properties, looked up once per context. `getPowerupSlotByCode` answers for a
+ * VISIBLE slot of a registered plugin powerup — Remzot's own, since Remzot registers Zotero Item at start.
+ * (RemNote then also makes sure the property rem is in order, as it does on every write to the property.)
+ */
+async function userSlotIds(plugin: RNPlugin, ctx: SyncContext): Promise<Record<UserSlot, string>> {
+  if (ctx.userSlotIds) return ctx.userSlotIds;
+  const ids = {} as Record<UserSlot, string>;
+  for (const slot of USER_SLOTS) {
+    const prop = await plugin.powerup.getPowerupSlotByCode(ZOTERO_ITEM_POWERUP, slot);
+    if (!prop?._id) throw new Error(`RemNote has no ${USER_SLOT_NAME[slot]} property for Zotero Item`);
+    ids[slot] = prop._id;
+  }
+  ctx.userSlotIds = ids;
+  return ids;
+}
+
+/** RemNote's own test for a property row: the rem's text begins with a reference to the property's rem. */
+const isRowOf = (rem: PluginRem, propId: string): boolean => {
+  const first = Array.isArray(rem.text) ? rem.text[0] : undefined;
+  return !!first && typeof first === 'object' && (first as { _id?: string })._id === propId;
+};
+
+/**
+ * A doc's Status, Rating and Tags, read from its property ROWS — never from RemNote's inline copy (R-064,
+ * 2026-12-05). A row is a child of the doc whose text begins with a reference to the property's rem; its
+ * value (backText) is the property's value. RemNote keeps the row current and draws only the row: with no
+ * row the property shows Empty, even where the inline copy (`ps`), which it stopped updating in July 2026,
+ * still holds a value. `getPowerupPropertyAsRichText` returns the row only while a running plugin has
+ * registered Zotero Item, and the stale inline copy otherwise (RemNote 1.30.9, read in its code and seen
+ * live in Test1) — so these three are read here, which doesn't depend on that.
+ *
+ * Nothing is told (`ok: false`) when the children can't be read or RemNote won't give the property ids. A
+ * property with two or more rows is not read either (`manyRows`): RemNote's own reader takes the first, but
+ * which one is meant can't be told. A failed read is never taken for an empty property: the replace-exactly
+ * tag push would then remove the item's tags in Zotero.
+ */
+export async function readUserSlots(plugin: RNPlugin, ctx: SyncContext, rem: PluginRem): Promise<UserSlotsRead> {
+  let ids: Record<UserSlot, string>;
+  try {
+    ids = await userSlotIds(plugin, ctx);
+  } catch (err) {
+    return { ok: false, why: `RemNote did not give the Zotero Item properties (${errMsg(err)})` };
+  }
+  let kids: PluginRem[];
+  try {
+    kids = [...((await rem.getChildrenRem()) ?? [])];
+  } catch (err) {
+    return { ok: false, why: `its properties could not be read (${errMsg(err)})` };
+  }
+  // RemNote drops a child whose read fails without a word (R-062). The doc's own child list — a cache it
+  // fills only for docs it has loaded — may then name it: one still under the doc is read on its own.
+  const seen = new Set(kids.map((k) => k._id));
+  for (const id of Array.isArray(rem.children) ? rem.children : []) {
+    if (seen.has(id)) continue;
+    let child: PluginRem | undefined;
+    try {
+      child = await plugin.rem.findOne(id);
+    } catch (err) {
+      return { ok: false, why: `one of its children could not be read (${errMsg(err)})` };
+    }
+    // Nothing found: the list is a cache, and may name a rem since moved or deleted.
+    if (child?.parent === rem._id) kids.push(child);
+  }
+  const values: Partial<Record<UserSlot, RichTextInterface>> = {};
+  const manyRows: Partial<Record<UserSlot, number>> = {};
+  for (const slot of USER_SLOTS) {
+    const rows = kids.filter((k) => isRowOf(k, ids[slot]));
+    if (rows.length > 1) manyRows[slot] = rows.length;
+    else if (rows.length === 1) values[slot] = rows[0].backText ?? [];
+  }
+  return { ok: true, values, manyRows };
+}
+
+/**
+ * Whether a doc's Status is EMPTY, or `null` when that can't be told right now. Empty means no Status
+ * row (RemNote shows Empty), a row holding only whitespace, or a reference to an option with an empty
  * name — what RemNote stores when a select property is set to nothing (checked 2026-11-06). A
  * reference RemNote can't look up right now is NOT taken for empty (R-034), and neither is a failed read.
+ * `read` passes a `readUserSlots` answer already in hand.
  */
-async function statusIsEmpty(plugin: RNPlugin, ctx: SyncContext, rem: PluginRem): Promise<boolean | null> {
+export async function statusIsEmpty(
+  plugin: RNPlugin,
+  ctx: SyncContext,
+  rem: PluginRem,
+  read?: UserSlotsRead
+): Promise<boolean | null> {
   try {
-    const rt = await rem.getPowerupPropertyAsRichText(ZOTERO_ITEM_POWERUP, SLOTS.status);
-    for (const el of rt ?? []) {
+    const r = read ?? (await readUserSlots(plugin, ctx, rem));
+    if (!r.ok || r.manyRows[SLOTS.status]) return null;
+    for (const el of r.values[SLOTS.status] ?? []) {
       if (typeof el === 'string') {
         if (el.trim()) return false;
         continue;
@@ -895,23 +1011,28 @@ async function statusIsEmpty(plugin: RNPlugin, ctx: SyncContext, rem: PluginRem)
  * never replaced (R-006). A Status that can't be told (one retry) is left alone. Returns what happened
  * and the Status now on the doc ('' when unread), which create/adopt send to Zotero as a tag.
  */
-async function fillEmptyStatus(
+export async function fillEmptyStatus(
   plugin: RNPlugin,
   ctx: SyncContext,
   rem: PluginRem,
   log?: SyncLog
 ): Promise<{ outcome: 'filled' | 'kept' | 'unread'; status: string }> {
-  let empty = await statusIsEmpty(plugin, ctx, rem);
+  let read = await readUserSlots(plugin, ctx, rem);
+  let empty = await statusIsEmpty(plugin, ctx, rem, read);
   if (empty === null) {
     await new Promise<void>((r) => setTimeout(r, 250));
-    empty = await statusIsEmpty(plugin, ctx, rem);
+    read = await readUserSlots(plugin, ctx, rem);
+    empty = await statusIsEmpty(plugin, ctx, rem, read);
   }
   if (empty === null) {
-    log?.log('apply', `  Status left as it is — the Status of rem ${rem._id} could not be read.`);
+    const why = !read.ok
+      ? read.why
+      : manyRowsWhy(read, [SLOTS.status]) || 'it points at a rem RemNote could not find';
+    log?.log('apply', `  Status left as it is — the Status of rem ${rem._id} could not be told: ${why}.`);
     return { outcome: 'unread', status: '' };
   }
   if (!empty) {
-    const status = await slotToComparable(plugin, ctx, await getSlotRichText(rem, SLOTS.status));
+    const status = read.ok ? await slotToComparable(plugin, ctx, read.values[SLOTS.status]) : '';
     return { outcome: 'kept', status };
   }
   const stRem = await ensureRefRem(plugin, ctx, HIERARCHY.statuses, DEFAULT_STATUS);
@@ -1042,7 +1163,11 @@ async function resolveRefName(plugin: RNPlugin, ctx: SyncContext, id: string): P
   return (await readRefName(plugin, ctx, id)) ?? '';
 }
 
-/** Read a slot as RichText, preserving reference elements (undefined if unset/error). */
+/**
+ * Read a slot as RichText, preserving reference elements (undefined if unset/error). For a VISIBLE slot
+ * RemNote answers the property row only while a running plugin has registered Zotero Item — Remzot itself
+ * — and its stale inline copy otherwise (R-064). Status, Rating and Tags go through `readUserSlots` instead.
+ */
 async function getSlotRichText(rem: PluginRem, slot: string): Promise<RichTextInterface | undefined> {
   try {
     return await rem.getPowerupPropertyAsRichText(ZOTERO_ITEM_POWERUP, slot);
@@ -1216,35 +1341,50 @@ export async function diffItem(
 }
 
 /**
- * Build the exact Zotero tag set for a locally-edited item from its three user-owned slots:
- * Status (the referenced status name → one tag), Rating (the raw text → one tag), and Tags
- * (one tag per picked reference — multi-word tags stay intact; typed text is whitespace-split,
- * see `slotToTagList`). Empty values are dropped and duplicates removed (first occurrence wins).
- * This is what gets written back to Zotero, replacing the item's tags exactly.
- * `statusIfEmpty` stands in for a Status the same run is about to fill (R-006), so the pushed tag
- * set already carries it.
+ * The tag set to send, from the raw values: trimmed, duplicates removed (first occurrence wins), and
+ * NEVER an empty tag or one made only of commas and spaces (R-063) — a reference to a deleted rem reads
+ * as '', and RemNote keeps the ", " between picked tags as text.
  */
-async function computePushTags(
-  plugin: RNPlugin,
-  ctx: SyncContext,
-  rem: PluginRem,
-  statusIfEmpty?: string
-): Promise<string[]> {
-  const status =
-    (await slotToComparable(plugin, ctx, await getSlotRichText(rem, SLOTS.status))) || (statusIfEmpty ?? '');
-  const rating = await slotToComparable(plugin, ctx, await getSlotRichText(rem, SLOTS.rating));
-  const tagList = await slotToTagList(plugin, ctx, await getSlotRichText(rem, SLOTS.tags));
-  const raw = [status, rating, ...tagList];
+export function cleanTagSet(raw: string[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const t of raw) {
     const tag = t.trim();
-    if (tag && !seen.has(tag)) {
-      seen.add(tag);
-      out.push(tag);
-    }
+    if (!tag.replace(/[\s,]+/g, '') || seen.has(tag)) continue;
+    seen.add(tag);
+    out.push(tag);
   }
   return out;
+}
+
+/** The tag set a push would send, or why it can't be told. */
+export type PushTags = { ok: true; tags: string[] } | { ok: false; why: string };
+
+/**
+ * Build the exact Zotero tag set for a locally-edited item from its three user-owned properties,
+ * read from their rows (`readUserSlots`, R-064): Status (the referenced status name → one tag),
+ * Rating (→ one tag), and Tags (one tag per picked reference — multi-word tags stay intact; typed text
+ * is split on whitespace and commas, see `slotToTagList`). Cleaned by `cleanTagSet`.
+ * This is what gets written back to Zotero, replacing the item's tags exactly — so when the rows can't
+ * be read, the answer is `ok: false`, never a smaller set.
+ * `statusIfEmpty` stands in for a Status the same run is about to fill (R-006), so the pushed tag
+ * set already carries it. `read` passes a `readUserSlots` answer already in hand.
+ */
+export async function computePushTags(
+  plugin: RNPlugin,
+  ctx: SyncContext,
+  rem: PluginRem,
+  statusIfEmpty?: string,
+  read?: UserSlotsRead
+): Promise<PushTags> {
+  const r = read ?? (await readUserSlots(plugin, ctx, rem));
+  if (!r.ok) return r;
+  const many = manyRowsWhy(r, USER_SLOTS);
+  if (many) return { ok: false, why: many };
+  const status = (await slotToComparable(plugin, ctx, r.values[SLOTS.status])) || (statusIfEmpty ?? '');
+  const rating = await slotToComparable(plugin, ctx, r.values[SLOTS.rating]);
+  const tagList = await slotToTagList(plugin, ctx, r.values[SLOTS.tags]);
+  return { ok: true, tags: cleanTagSet([status, rating, ...tagList]) };
 }
 
 /**
@@ -1839,6 +1979,7 @@ export async function computeSyncPlan(
   const alreadyPresent: KeptEntry[] = [];
   let skippedInternal = 0;
   let notesHeldBack = 0;
+  let tagPushesHeldBack = 0;
   let listed = 0;
   let diagged = 0;
 
@@ -1959,7 +2100,9 @@ export async function computeSyncPlan(
       // Status: an EMPTY one is filled with the default, as on create — never one the user set (R-006).
       // Checked on every kept doc, independent of the version gate: a doc an older run left without a
       // Status is otherwise up to date. A Status that can't be told is not taken for an empty one.
-      const statusEmpty = (await statusIsEmpty(plugin, ctx, child)) === true;
+      // Status, Rating and Tags are read once, from the doc's property rows (R-064).
+      const user = await readUserSlots(plugin, ctx, child);
+      const statusEmpty = (await statusIsEmpty(plugin, ctx, child, user)) === true;
       if (statusEmpty) changes.push({ field: 'status', fromDisplay: '(empty)', toDisplay: DEFAULT_STATUS });
       if (changes.length > 0) {
         toUpdate.push({ id: `u:${child._id}`, name, rem: child, item, changes });
@@ -1977,9 +2120,16 @@ export async function computeSyncPlan(
       // user-owned fields (Status/Rating/Tags) back to Zotero as the item's exact tag set.
       // Skipped on the first run (no lastSyncAt) and when the resulting tags already match.
       if (ctx.lastSyncAt > 0 && child.updatedAt > ctx.lastSyncAt) {
-        const tags = await computePushTags(plugin, ctx, child, statusEmpty ? DEFAULT_STATUS : undefined);
+        const push = await computePushTags(plugin, ctx, child, statusEmpty ? DEFAULT_STATUS : undefined, user);
+        const tags = push.ok ? push.tags : [];
         const zoteroTags = [...new Set((item.data.tags ?? []).map((t) => t.tag))];
-        if (asSortedSet(tags.join('\n')) !== asSortedSet(zoteroTags.join('\n'))) {
+        if (!push.ok) {
+          // Never a smaller tag set for a doc whose properties couldn't be read: the push replaces the
+          // item's tags exactly (R-064).
+          tagPushesHeldBack += 1;
+          if (tagPushesHeldBack <= HELD_LOG_CAP)
+            log?.log('plan', `  PUSH   "${shown}" held back — ${push.why} (id=${child._id}).`);
+        } else if (asSortedSet(tags.join('\n')) !== asSortedSet(zoteroTags.join('\n'))) {
           toPushTags.push({
             id: `p:${child._id}`,
             name,
@@ -2217,10 +2367,17 @@ export async function computeSyncPlan(
       `${notesHeldBack} note(s) held back — part of the doc could not be read (RemNote still loading, or a link to a missing rem RemNote did not mark as deleted).`
     );
   }
+  if (tagPushesHeldBack > HELD_LOG_CAP)
+    log?.log('plan', `  … (${tagPushesHeldBack - HELD_LOG_CAP} more held-back tag pushes not individually listed)`);
+  if (tagPushesHeldBack)
+    log?.log(
+      'plan',
+      `${tagPushesHeldBack} tag push(es) held back — their Status, Rating or Tags could not be read (R-064).`
+    );
 
   log?.log(
     'plan',
-    `Plan summary → create=${toCreate.length}, update=${toUpdate.length}, match=${toMatch.length} (finish=${toFinish}), push=${toPushTags.length}, notes=${toPushNotes.length} (formatOnly=${formatOnlyNotes}), notesToTrash=${toTrashNotes.length}, notesHeldBack=${notesHeldBack}, delete=${finalDelete.length}, skippedInternal=${skippedInternal}, emptyLibrarySkippedDeletes=${emptyLibrarySkippedDeletes}, partialFetchSkippedDeletes=${partialFetchSkippedDeletes}, notesSuspect=${notesSuspect}.`
+    `Plan summary → create=${toCreate.length}, update=${toUpdate.length}, match=${toMatch.length} (finish=${toFinish}), push=${toPushTags.length}, tagPushesHeldBack=${tagPushesHeldBack}, notes=${toPushNotes.length} (formatOnly=${formatOnlyNotes}), notesToTrash=${toTrashNotes.length}, notesHeldBack=${notesHeldBack}, delete=${finalDelete.length}, skippedInternal=${skippedInternal}, emptyLibrarySkippedDeletes=${emptyLibrarySkippedDeletes}, partialFetchSkippedDeletes=${partialFetchSkippedDeletes}, notesSuspect=${notesSuspect}.`
   );
 
   return {
@@ -2239,6 +2396,7 @@ export async function computeSyncPlan(
     partialFetchSkippedDeletes,
     notesHeldBack,
     notesSuspect,
+    tagPushesHeldBack,
   };
 }
 
@@ -3044,13 +3202,18 @@ export async function syncSingleItem(
   // Normalize BOTH sides identically (trim + drop-empties + sort via asSortedSet, dedup the Zotero
   // side via Set) — exactly the library push gate's comparison — so a stray empty/duplicate Zotero
   // tag doesn't trigger a needless replace-exactly PATCH. `desiredTags` is already clean.
-  const desiredTags = await computePushTags(plugin, ctx, rem);
+  // Read from the property rows (R-064); when they can't be read, no tags are sent rather than fewer.
+  const desired = await computePushTags(plugin, ctx, rem);
   const currentTags = [...new Set((item.data.tags ?? []).map((t) => t.tag))];
   let pushed: string[] | null = null;
   let version = item.version;
-  if (asSortedSet(desiredTags.join('\n')) !== asSortedSet(currentTags.join('\n'))) {
-    version = await pushItemTags(plugin, key, item.version, desiredTags, log);
-    pushed = desiredTags;
+  let tagsHeldWhy = '';
+  if (!desired.ok) {
+    tagsHeldWhy = desired.why;
+    log?.log('apply', `  tags not sent to Zotero — ${desired.why}.`);
+  } else if (asSortedSet(desired.tags.join('\n')) !== asSortedSet(currentTags.join('\n'))) {
+    version = await pushItemTags(plugin, key, item.version, desired.tags, log);
+    pushed = desired.tags;
   }
 
   // NOTES: Remnote → Zotero, one-way. Unlike the bulk sync this pushes UNCONDITIONALLY rather
@@ -3099,6 +3262,7 @@ export async function syncSingleItem(
   if (pulled.length) parts.push(`refreshed ${pulled.join(', ')}`);
   if (statusFilled) parts.push(`set the empty Status to ${DEFAULT_STATUS}`);
   if (pushed) parts.push(`pushed ${pushed.length} tag${pushed.length === 1 ? '' : 's'} to Zotero`);
+  if (tagsHeldWhy) parts.push(`did not send the tags to Zotero (${tagsHeldWhy})`);
   if (notesPushed) parts.push('pushed notes to Zotero');
   if (notesHeld)
     parts.push(

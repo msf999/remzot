@@ -391,6 +391,11 @@ export const ZoteroSync = () => {
           `${newPlan.notesHeldBack} note(s) held back — part of their doc couldn't be read (RemNote still loading, or a link to a missing rem); the Log lists them.`
         );
       }
+      if (newPlan.tagPushesHeldBack) {
+        parts.push(
+          `${newPlan.tagPushesHeldBack} tag push(es) held back — their Status, Rating or Tags couldn't be read (RemNote still loading, or a property with two rows); the Log lists them.`
+        );
+      }
       // ALL EIGHT categories, or the line contradicts itself: gated on only five of them, a preview
       // whose sole staged work was note pushes or duplicate folds still claimed everything was in sync.
       if (
