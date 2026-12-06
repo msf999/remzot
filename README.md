@@ -151,6 +151,28 @@ properties at the top of the document:
 > **Single/Multi Select** — Single for **Status** and **Rating**, Multi for **Tags**. You then pick from reusable
 > dropdown chips instead of typing free text, which is faster, keeps values consistent, and pushes
 > back to Zotero cleanly.
+>
+> **Status needs two more steps, or you end up with two sets of statuses.** Remzot fills an empty
+> Status with a link to `Zotero/Statuses/In Progress`, but the Status menu offers the property's own
+> options, which are separate from those entries — so every status picked from that menu lands in a
+> second set with the same names. (Switching an existing Status to Single Select even builds those options
+> for you, from the values in use.) To make the menu offer the `Zotero/Statuses` entries instead,
+> once your first sync has created them:
+>
+> 1. Click the **Status** property → **Source** → **Bullet With a Specific Tag**, then **Tag** →
+>    type *Statuses* and pick the result with *Zotero* under it (not **Create Bullet**).
+> 2. Tag each entry under `Zotero/Statuses` with **Statuses**: open it and click the **Tag** button
+>    under its title. Remzot only creates *In Progress* — add any other status you want
+>    (*Completed*, *Not Started*, *Abandoned*, …) as an entry under `Zotero/Statuses`, and tag it
+>    the same way.
+>
+> The menu then offers exactly the tagged entries. A paper whose status you picked from the old
+> menu keeps the old option: open each old option (under **Zotero Item** › **Status**) to see which
+> papers use it, pick their Status again, and only then delete the option. Reloading or updating
+> Remzot keeps these settings.
+>
+> **Rating and Tags need nothing more:** Remzot never writes them, so every value comes from their
+> own menus.
 
 The item's **abstract** is written into the document **body** once, when the document is created.
 
