@@ -7,7 +7,7 @@
 import type { RNPlugin } from '@remnote/plugin-sdk';
 import { SETTINGS } from './consts';
 import type { SyncLog } from './log';
-import { normalizeDoi } from './semantic';
+import { normalizeDoi } from './library';
 
 /** A Zotero creator (author/editor/translator/…). People have first/last; institutions have `name`. */
 export interface ZoteroCreator {
@@ -1091,38 +1091,50 @@ export function titleSearchWords(title: string, max = 6): string {
  * only attachments' full text (verified 2026-11-05: an item's exact DOI found nothing). Until then this
  * searched the DOI alone, so it found almost nothing and an Add could duplicate an item already in
  * Zotero. It now searches by the paper's title words (six, then three), and keeps the DOI search as a
- * last try for items whose PDF's indexed text carries the DOI. Best-effort: any failure returns null.
+ * last try for items whose PDF's indexed text carries the DOI. `keys` names items to look at whatever their
+ * title: those of the pages whose DOI RemNote didn't give (R-069).
+ *
+ * Null means Zotero answered and has no such item. THROWS when a request failed and the others didn't find
+ * it: the paper may be there all the same (until 2026-12-23 that counted as "not in Zotero").
  */
 export async function findZoteroItemByDoi(
   plugin: RNPlugin,
   doi: string,
   log?: SyncLog,
-  title?: string
+  title?: string,
+  keys: string[] = []
 ): Promise<ZoteroItem | null> {
   const clean = normalizeDoi(doi);
   if (!clean) return null;
-  try {
-    const { userId, headers } = await readZoteroCreds(plugin, log);
-    const base = `${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}/items`;
-    const searches: string[] = [];
-    for (const words of [titleSearchWords(title ?? '', 6), titleSearchWords(title ?? '', 3)]) {
-      const url = `${base}?q=${encodeURIComponent(words)}&limit=50`;
-      if (words && !searches.includes(url)) searches.push(url);
-    }
-    searches.push(`${base}?q=${encodeURIComponent(clean)}&qmode=everything&limit=50`);
-    for (const url of searches) {
+  const { userId, headers } = await readZoteroCreds(plugin, log);
+  const base = `${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}/items`;
+  const searches: string[] = [];
+  for (const words of [titleSearchWords(title ?? '', 6), titleSearchWords(title ?? '', 3)]) {
+    const url = `${base}?q=${encodeURIComponent(words)}&limit=50`;
+    if (words && !searches.includes(url)) searches.push(url);
+  }
+  searches.push(`${base}?q=${encodeURIComponent(clean)}&qmode=everything&limit=50`);
+  const known = keys.filter(Boolean);
+  for (let i = 0; i < known.length; i += 50) searches.push(`${base}?itemKey=${known.slice(i, i + 50).join(',')}&limit=50`);
+  let failure = '';
+  for (const url of searches) {
+    try {
       const res = await zoteroFetch(url, { headers });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        failure = `Zotero answered HTTP ${res.status}`;
+        continue;
+      }
       for (const it of (await res.json()) as ZoteroItem[]) {
         if (it.data?.deleted) continue;
         if (normalizeDoi(it.data?.DOI) === clean || normalizeDoi(parseDoiFromExtra(it.data?.extra)) === clean) return it;
       }
+    } catch (err) {
+      failure = `Zotero didn't answer: ${err instanceof Error ? err.message : String(err)}`;
     }
-    return null;
-  } catch (err) {
-    log?.log('apply', `DOI pre-existence check failed for ${clean} (proceeding): ${String(err)}`);
-    return null;
   }
+  if (!failure) return null;
+  log?.log('apply', `Looking for DOI ${clean} in Zotero failed: ${failure}.`);
+  throw new Error(failure);
 }
 
 /** A 32-char alphanumeric write token (random, never reused — reuse within 12h → 412). */

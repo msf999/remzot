@@ -16,8 +16,9 @@ import { contextOf, rewriteRichText, scanRichText, type FoundGroup, type GroupEd
 import { CONVERT_WIDGET, SESSION, SLOTS, ZOTERO_ITEM_POWERUP } from './consts';
 import type { SyncLog } from './log';
 import { isPropertyRem, safeRichTextToString } from './notes';
-import { normalizeDoi, type LibDoc, type NumberedRefList, type RelatedPaper } from './semantic';
-import { addRelatedItem, findItemsParent, type SyncContext } from './sync';
+import { findItemsParent, type Library, normalizeDoi, paperDoi } from './library';
+import type { NumberedRefList, RelatedPaper } from './semantic';
+import { addRelatedItem, type SyncContext } from './sync';
 
 const COMMAND = 'Remzot: Convert Inline Citations';
 const NOT_PLACED = `Put the cursor in a rem of a paper under Zotero/Items, or open the paper, then run ${COMMAND} again.`;
@@ -121,22 +122,15 @@ export interface PaperInfo {
   key: string;
 }
 
+/** Throws when the paper has a DOI RemNote doesn't give. */
 export async function readPaper(plugin: RNPlugin, paperId: string): Promise<PaperInfo | null> {
   const rem = await plugin.rem.findOne(paperId);
   if (!rem) return null;
-  const slot = async (code: string): Promise<string> => {
-    try {
-      return (await rem.getPowerupProperty(ZOTERO_ITEM_POWERUP, code)) ?? '';
-    } catch {
-      return '';
-    }
-  };
-  return {
-    id: rem._id,
-    name: (await safeRichTextToString(plugin, rem.text)).trim(),
-    doi: normalizeDoi(await slot(SLOTS.doi)),
-    key: (await slot(SLOTS.key)).trim(),
-  };
+  const name = (await safeRichTextToString(plugin, rem.text)).trim();
+  const doi = await paperDoi(plugin, rem);
+  if (doi === null) throw new Error(`RemNote didn't give the DOI of ${name} just now. Try again in a moment.`);
+  const key = (await rem.getPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.key).catch(() => '')) ?? '';
+  return { id: rem._id, name, doi: normalizeDoi(doi), key: key.trim() };
 }
 
 // ───────────────────────── Scan ─────────────────────────
@@ -244,47 +238,12 @@ export async function scanForCitations(plugin: RNPlugin, paperId: string, rootId
 
 // ───────────────────────── The library ─────────────────────────
 
-/** The synced docs under Zotero/Items, by DOI and by Zotero key. */
-export interface LibraryIndex {
-  byDoi: Map<string, LibDoc>;
-  byKey: Map<string, LibDoc>;
-}
-
-/** Read every Zotero/Items doc's DOI and key — 20 docs at a time, so a 1,500-item library is quick. */
-export async function buildLibraryIndex(plugin: RNPlugin): Promise<LibraryIndex> {
-  const byDoi = new Map<string, LibDoc>();
-  const byKey = new Map<string, LibDoc>();
-  const items = await findItemsParent(plugin);
-  if (!items) return { byDoi, byKey };
-  const children = await items.getChildrenRem();
-  for (let i = 0; i < children.length; i += 20) {
-    await Promise.all(
-      children.slice(i, i + 20).map(async (child) => {
-        try {
-          const [doi, key] = await Promise.all([
-            child.getPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.doi),
-            child.getPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.key),
-          ]);
-          const doc = { remId: child._id, name: '' };
-          const d = normalizeDoi(doi ?? '');
-          if (d && !byDoi.has(d)) byDoi.set(d, doc);
-          const k = (key ?? '').trim();
-          if (k && !byKey.has(k)) byKey.set(k, doc);
-        } catch {
-          // not a synced item (structural rem, keyless doc)
-        }
-      })
-    );
-  }
-  return { byDoi, byKey };
-}
-
-/** The library doc for a reference, matched by DOI. */
-export const libraryDocFor = (paper: RelatedPaper, lib: LibraryIndex): LibDoc | undefined =>
+/** The library doc (rem id) for a reference, matched by DOI. */
+export const libraryDocFor = (paper: RelatedPaper, lib: Library): string | undefined =>
   paper.doi ? lib.byDoi.get(paper.doi) : undefined;
 
 /** A reference can be cited when it is in the library or can be added (it has a DOI). */
-export const canConvert = (paper: RelatedPaper, lib: LibraryIndex): boolean => !!paper.doi || !!libraryDocFor(paper, lib);
+export const canConvert = (paper: RelatedPaper, lib: Library): boolean => !!paper.doi || !!libraryDocFor(paper, lib);
 
 // ───────────────────────── Rows: one per citation number ─────────────────────────
 
@@ -313,7 +272,7 @@ export interface NumberRow {
  * number. A match starts ticked unless every place the number appears looks like a non-citation, or
  * the reference can't be cited (no DOI and not in the library). Unnumbered lists match nothing.
  */
-export function buildRows(scan: ScanResult, refs: NumberedRefList, lib: LibraryIndex): NumberRow[] {
+export function buildRows(scan: ScanResult, refs: NumberedRefList, lib: Library): NumberRow[] {
   const byNumber = new Map<number, Occurrence[]>();
   for (const r of scan.rems)
     for (const o of r.occurrences)
@@ -367,15 +326,15 @@ export interface ConvertResult {
   remsSkipped: { remId: string; reason: string }[];
   groupsConverted: number;
   citesWritten: number;
-  /** Papers that got a new Zotero/Items doc, for the on-page menu. */
-  added: { doi: string; remId: string; name: string }[];
+  /** The pages of the papers the popup's library didn't have, for the on-page menu. */
+  added: { doi: string; remId: string }[];
 }
 
 export interface ConvertArgs {
   scan: ScanResult;
   rows: NumberRow[];
   refs: NumberedRefList;
-  lib: LibraryIndex;
+  lib: Library;
   /** The sync context for adding papers (item types + collections), built on first use. */
   getContext: () => Promise<SyncContext>;
   /** Zotero collections a newly added paper is filed into. */
@@ -434,7 +393,7 @@ export async function convertCitations(
     const inLibrary = libraryDocFor(paper, args.lib);
     const earlier = paper.doi ? madeThisRun.get(paper.doi) : undefined;
     if (inLibrary) {
-      outcome = { refIndex, ok: true, remId: inLibrary.remId, how: 'library', message: 'in your library' };
+      outcome = { refIndex, ok: true, remId: inLibrary, how: 'library', message: 'in your library' };
     } else if (earlier) {
       outcome = { refIndex, ok: true, remId: earlier, how: 'library', message: 'added earlier in this run' };
     } else if (!paper.doi) {
@@ -445,17 +404,14 @@ export async function convertCitations(
           plugin,
           { doi: paper.doi, title: paper.title || paper.fallbackTitle },
           await args.getContext(),
-          { collectionKeys: args.collectionKeys, findDoc: (key) => args.lib.byKey.get(key)?.remId },
+          { collectionKeys: args.collectionKeys },
           log
         );
         outcome =
           res.ok && res.remId
             ? { refIndex, ok: true, remId: res.remId, how: res.outcome ?? 'created', message: res.message }
             : { refIndex, ok: false, how: 'failed', message: res.message };
-        if (outcome.ok && outcome.remId && (res.outcome === 'created' || res.outcome === 'adopted')) {
-          const doc = await plugin.rem.findOne(outcome.remId);
-          added.push({ doi: paper.doi, remId: outcome.remId, name: doc ? (await safeRichTextToString(plugin, doc.text)).trim() : '' });
-        }
+        if (outcome.ok && outcome.remId) added.push({ doi: paper.doi, remId: outcome.remId });
       } catch (err) {
         outcome = { refIndex, ok: false, how: 'failed', message: errMsg(err) };
       }

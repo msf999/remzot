@@ -123,6 +123,8 @@ export const STORAGE = {
    * couldn't be pushed is still seen next run (R-065 review, 2026-12-05). Rewritten at the end of each Apply.
    */
   pushRecheck: 'pushRecheck',
+  /** The OpenAlex work id of each DOI in the library (semantic.ts `fetchLibraryWids`) — on this device only. */
+  openAlexIds: 'openAlexIds',
 } as const;
 
 /** Session-storage keys (per-client, ephemeral). */

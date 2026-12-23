@@ -1,7 +1,6 @@
 import { renderWidget, usePlugin, WidgetLocation } from '@remnote/plugin-sdk';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  buildLibraryIndex,
   buildRows,
   canConvert,
   convertCitations,
@@ -9,20 +8,21 @@ import {
   readPaper,
   scanForCitations,
   type ConvertResult,
-  type LibraryIndex,
   type NumberRow,
   type PaperInfo,
   type PaperOutcome,
   type ScanResult,
 } from '../lib/citeConvert';
 import { SESSION, SETTINGS } from '../lib/consts';
+import { type Library, readLibrary } from '../lib/library';
 import { SyncLog } from '../lib/log';
 import { fetchNumberedReferences, type NumberedRef, type NumberedRefList, setOpenAlexKeySource } from '../lib/semantic';
 import { buildSyncContext, type SyncContext } from '../lib/sync';
 import { fetchItemByKey, findZoteroItemByDoi } from '../lib/zoteroApi';
 
-/** Where a not-yet-in-library reference stands in Zotero (checked in the background). */
-type ZoteroStatus = 'checking' | 'zotero' | 'both' | 'new';
+/** Where a not-yet-in-library reference stands in Zotero (checked in the background). 'unknown': Zotero
+ *  couldn't be asked. */
+type ZoteroStatus = 'checking' | 'zotero' | 'both' | 'new' | 'unknown';
 
 type Phase = 'loading' | 'ready' | 'converting' | 'done' | 'failed';
 
@@ -92,7 +92,7 @@ export const ConvertCitations = () => {
   const [stage, setStage] = useState('Reading the rems…');
   const [paper, setPaper] = useState<PaperInfo | null>(null);
   const [scan, setScan] = useState<ScanResult | null>(null);
-  const [lib, setLib] = useState<LibraryIndex | null>(null);
+  const [lib, setLib] = useState<Library | null>(null);
   const [refs, setRefs] = useState<NumberedRefList | null>(null);
   const [rows, setRows] = useState<NumberRow[]>([]);
   const [zotero, setZotero] = useState<Record<string, ZoteroStatus>>({});
@@ -145,8 +145,9 @@ export const ConvertCitations = () => {
         setScan(found);
 
         setStage('Reading your library…');
-        const index = await buildLibraryIndex(plugin);
-        log.log('scan', `Library: ${index.byKey.size} synced doc(s), ${index.byDoi.size} with a DOI.`);
+        const index = await readLibrary(plugin);
+        if (!index.items) throw new Error("RemNote didn't give Zotero › Items just now. Close this and try again in a moment.");
+        log.log('scan', `Library: ${index.papers} synced doc(s), ${index.dois} with a DOI, ${index.unread.length} of them not read.`);
         if (cancelled) return;
         setLib(index);
 
@@ -219,8 +220,10 @@ export const ConvertCitations = () => {
       const worker = async (): Promise<void> => {
         for (let next = queue.shift(); next; next = queue.shift()) {
           const { doi, title } = next;
-          const item = await findZoteroItemByDoi(plugin, doi, undefined, title).catch(() => null);
-          const status: ZoteroStatus = item ? (lib.byKey.has(item.key) ? 'both' : 'zotero') : 'new';
+          const status = await findZoteroItemByDoi(plugin, doi, undefined, title).then(
+            (item): ZoteroStatus => (item ? (lib.byKey.has(item.key) ? 'both' : 'zotero') : 'new'),
+            (): ZoteroStatus => 'unknown'
+          );
           setZotero((z) => ({ ...z, [doi]: status }));
         }
       };

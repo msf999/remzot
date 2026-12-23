@@ -8,12 +8,14 @@
  *   - a source failed (rate-limited, offline) or is still being asked;
  *   - a very widely cited paper's Citations list is cut short: OpenCitations sends every citation at
  *     once, which takes minutes, and the menu stops waiting after 45 s (R-047, 2026-11-25);
- *   - the sources really have nothing for the paper.
+ *   - the sources really have nothing for the paper;
+ *   - RemNote didn't give the whole library, so In Library misses papers (R-069, 2026-12-23).
  * For the page open in the focused pane, the popup (widgets/cite_debug.tsx) shows:
  *   - the page: is it a Zotero item, and its key;
  *   - the menu: registered once? What it last showed on this page — the menu writes
  *     that per page to session storage (`MenuState` under `menuStateKey`), and the popup reads it live;
  *   - the DOI now: as the menu reads it, what the property holds, and Zotero's;
+ *   - the library now: how many papers, and how many of their DOIs RemNote gives;
  *   - the sources now: each asked afresh (`checkSources`), with its answer;
  * then a verdict (`verdictFor`) saying what to do. Refresh (`SESSION.citeRefresh`) makes that page's
  * menu read the page again and ask the sources again.
@@ -27,11 +29,11 @@ import {
   SLOTS,
   ZOTERO_ITEM_POWERUP,
 } from './consts';
+import { type Library, normalizeDoi, paperDoi } from './library';
 import { safeRichTextToString } from './notes';
 import {
   type CitationsCut,
   ENRICH_TIME_LIMIT_MS,
-  normalizeDoi,
   SOURCE_TIME_LIMIT_MS,
   type SourceCheck,
   type SourceName,
@@ -82,6 +84,8 @@ export interface MenuState {
   askedAt?: number;
   /** Sources that failed in that ask, in words. */
   failed?: string[];
+  /** The library In Library was counted from; undefined while the menu is reading it. */
+  library?: LibraryInfo;
   /** Set when the Citations list is cut short (semantic.ts `citationsCut`): how many works OpenAlex
    *  counts as citing the paper, why the list is cut in words, and whether OpenCitations ran out of time
    *  (common for a paper cited this widely; asked again it may answer in time — its speed varies a lot). */
@@ -139,8 +143,46 @@ export function citationsCountText(shown: number, cut?: { total?: number } | nul
   return cut.total && cut.total > shown ? `${n(shown)} of ${n(cut.total)}` : `${n(shown)}+`;
 }
 
-export const countsText = (c: ListCounts, cut?: { total?: number } | null): string =>
-  `References ${n(c.references)} · In Library ${n(c.inLibrary)} · Citations ${citationsCountText(c.citations, cut)} · Related ${n(c.related)}`;
+/** How well the library was read (lib/library.ts), without its papers. */
+export interface LibraryInfo {
+  /** Whether RemNote gave Zotero › Items. */
+  found: boolean;
+  papers: number;
+  dois: number;
+  /** How many of the DOIs RemNote didn't give, and the names of the first of those papers. */
+  unread: number;
+  unreadNames: string[];
+}
+
+export const libraryInfo = (l: Library): LibraryInfo => ({
+  found: !!l.items,
+  papers: l.papers,
+  dois: l.dois,
+  unread: l.unread.length,
+  unreadNames: l.unread.slice(0, 5).map((p) => p.name || '(no name)'),
+});
+
+/** The In Library count as the bar shows it: "…" while the library is being read, "?" when RemNote didn't
+ *  give it, "12+" when it didn't give the DOIs of some papers. */
+export function inLibraryText(shown: number, library?: LibraryInfo | null): string {
+  if (!library) return '…';
+  if (!library.found) return '?';
+  return library.unread ? `${n(shown)}+` : n(shown);
+}
+
+/** The library in words; `flaw` is what keeps In Library from being right ('' when nothing does). */
+export function libraryText(library: LibraryInfo): { text: string; flaw: string } {
+  if (!library.found) return { text: "RemNote didn't give Zotero › Items", flaw: "RemNote didn't give Zotero › Items." };
+  const text = `${n(library.papers)} papers under Zotero › Items, ${n(library.dois)} with a DOI`;
+  if (!library.unread) return { text, flaw: '' };
+  const missing = `${n(library.unread)} of the ${n(library.dois)} DOIs`;
+  const more = library.unread - library.unreadNames.length;
+  const which = `${library.unreadNames.join(', ')}${more > 0 ? ` and ${n(more)} more` : ''}`;
+  return { text: `${text}; RemNote didn't give ${missing} (${which})`, flaw: `RemNote didn't give ${missing} in your library: ${which}.` };
+}
+
+export const countsText = (c: ListCounts, library?: LibraryInfo | null, cut?: { total?: number } | null): string =>
+  `References ${n(c.references)} · In Library ${inLibraryText(c.inLibrary, library)} · Citations ${citationsCountText(c.citations, cut)} · Related ${n(c.related)}`;
 
 const SOURCE_LABEL: Record<SourceName, string> = {
   Semantic: 'Semantic Scholar',
@@ -226,7 +268,7 @@ export async function countMenus(plugin: RNPlugin): Promise<number> {
 
 /** The page's DOI, three ways. */
 export interface DoiInfo {
-  /** As the on-page menu reads it: the property's text ('' if none). */
+  /** As the on-page menu reads it now ('' if none, or if RemNote doesn't give it). */
   asMenu: string;
   asMenuError: string;
   /** What the property holds: a link rem (how Remzot writes it), plain text (older syncs), nothing,
@@ -259,7 +301,7 @@ export async function readDoi(plugin: RNPlugin, docId: string, key: string): Pro
   const rem = await plugin.rem.findOne(docId).catch(() => undefined);
   if (rem) {
     try {
-      d.asMenu = ((await rem.getPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.doi)) ?? '').trim();
+      d.asMenu = (await paperDoi(plugin, rem)) ?? '';
     } catch (e) {
       d.asMenuError = errText(e);
     }
@@ -323,8 +365,8 @@ export interface SourcesInfo {
   doi: string;
   shown: string;
   checks: SourceCheck[];
-  /** The lists the bar would hold (In Library aside); null while asking. */
-  counts: { references: number; citations: number; related: number } | null;
+  /** The lists the bar would hold; null while asking. */
+  counts: ListCounts | null;
   /** Set when the Citations list would be cut short (see semantic.ts `citationsCut`). */
   citationsCut?: CitationsCut;
   startedAt: number;
@@ -339,6 +381,8 @@ export interface CheckState {
   doi?: DoiInfo;
   /** Undefined until asked — and when no DOI could be found anywhere. */
   sources?: SourcesInfo;
+  /** The library as RemNote gives it now; undefined until read. */
+  library?: LibraryInfo;
   /** Whether Remzot's "OpenAlex API Key" setting holds a key (R-050); undefined until read. */
   openAlexKey?: boolean;
   finished: boolean;
@@ -587,8 +631,7 @@ export function verdictFor(s: CheckState, menu: MenuState | null | undefined, no
     return verdict(
       'warn',
       `The menu has been loading this paper's lists for ${duration(waited)}.`,
-      `That is longer than it should take: ${bounds}. It may still be listing the papers in your library (once a session; ` +
-        `a big library takes a while), or it is stuck.${slowHere}`,
+      `That is longer than it should take: ${bounds}. It may be stuck.${slowHere}`,
       'Wait a minute. If nothing changes, press Refresh.',
       true
     );
@@ -607,10 +650,10 @@ export function verdictFor(s: CheckState, menu: MenuState | null | undefined, no
       ? verdict(
           'ok',
           'The citations bar looks fine; its Citations list is cut short.',
-          `${cut.note} The menu shows ${countsText(c, cut)}.`,
+          `${cut.note} The menu shows ${countsText(c, menu.library, cut)}.`,
           'Nothing to fix. For every work that cites the paper, open it on OpenAlex — its link in the menu.'
         )
-      : verdict('ok', 'The citations bar looks fine.', `The menu shows ${countsText(c)}.`);
+      : verdict('ok', 'The citations bar looks fine.', `The menu shows ${countsText(c, menu.library)}.`);
   if (!src) return verdict('info', 'Checking…');
   if (!src.counts) {
     if (menuTotal > 0 && !failedToFix.length) return fine();
@@ -714,6 +757,39 @@ export function verdictFor(s: CheckState, menu: MenuState | null | undefined, no
       oaAdvice
     );
   }
+  // In Library and ＋Add go by the library as RemNote gives it (R-069): in full, or not.
+  const flaw = s.library && libraryText(s.library).flaw;
+  if (flaw) {
+    return verdict(
+      'warn',
+      "The lists are fine, but In Library can't be trusted.",
+      `${flaw} So In Library may miss papers you have.`,
+      'Press Run again in a moment. If it stays, ' +
+        // A DOI property that links to a rem deleted since never comes back; a sync writes it again.
+        (s.library?.unread
+          ? `open ${s.library.unread === 1 ? 'that paper' : 'each of those papers'} and press Sync in its menu: that writes the DOI again.`
+          : 'reload RemNote.')
+    );
+  }
+  if (fresh.inLibrary > c.inLibrary) {
+    return verdict(
+      'warn',
+      'The menu misses papers that are in your library.',
+      `In Library shows ${inLibraryText(c.inLibrary, menu.library)}, but ${n(fresh.inLibrary)} of the listed papers are in your library now.`,
+      'Press Refresh.',
+      true
+    );
+  }
+  const menuFlaw = menu.library && libraryText(menu.library).flaw;
+  if (menuFlaw) {
+    return verdict(
+      'warn',
+      "The menu hasn't read your whole library.",
+      `In Library shows ${inLibraryText(c.inLibrary, menu.library)}, because when the menu read the library ${menuFlaw} RemNote gives all of it now.`,
+      'Press Refresh.',
+      true
+    );
+  }
   return fine();
 }
 
@@ -770,7 +846,7 @@ export function menuText(menu: MenuState | null | undefined): string {
   if (menu.missing === 'error') return `${when}: its read of the page failed (${menu.error || 'no reason given'}), so it showed nothing`;
   if (!menu.doi) return `${when}: read no DOI, so the citations bar is hidden`;
   if (menu.bar === 'loading') return `${when}: DOI ${menu.doi}; loading the lists since ${clock(menu.askingSince ?? menu.at)}`;
-  const counts = menu.counts ? countsText(menu.counts, menu.citationsCut) : '';
+  const counts = menu.counts ? countsText(menu.counts, menu.library, menu.citationsCut) : '';
   const failed = menu.failed?.length ? `; failed then: ${menu.failed.join('; ')}` : '';
   return `${when}: DOI ${menu.doi}; ${counts} (sources asked ${clock(menu.askedAt)}${failed})`;
 }
@@ -796,6 +872,7 @@ export function reportText(s: CheckState, menu: MenuState | null | undefined, v:
     lines.push(`DOI property holds: ${storedText(d)}`);
     lines.push(`DOI in Zotero: ${zoteroText(d)}`);
   }
+  if (s.library) lines.push(`Your library: ${libraryText(s.library).text}`);
   const src = s.sources;
   if (src) {
     lines.push('');
@@ -808,7 +885,7 @@ export function reportText(s: CheckState, menu: MenuState | null | undefined, v:
     }
     if (src.counts) {
       lines.push(
-        `  The bar would show: References ${n(src.counts.references)} · Citations ${citationsCountText(src.counts.citations, src.citationsCut)} · Related ${n(src.counts.related)}` +
+        `  The bar would show: ${countsText(src.counts, s.library, src.citationsCut)}` +
           (ranOutOfTime(src.checks) ? ' (a source that ran out of time counts as 0 here)' : '')
       );
     }

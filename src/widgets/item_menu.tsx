@@ -33,7 +33,16 @@ import { renderWidget, usePlugin, useTrackerPlugin, WidgetLocation } from '@remn
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { SESSION, SETTINGS, SLOTS, ZOTERO_ITEM_POWERUP } from '../lib/consts';
 import { BRAND_ICONS } from '../lib/brandIcons';
-import { citationsCutText, failedSources, type MenuState, menuStateKey } from '../lib/citeDebug';
+import {
+  citationsCutText,
+  failedSources,
+  inLibraryText,
+  libraryInfo,
+  libraryText,
+  type MenuState,
+  menuStateKey,
+} from '../lib/citeDebug';
+import { forgetLibrary, isComplete, type Library, normalizeDoi, noteAdded, paperDoi, readLibrary } from '../lib/library';
 import { safeRichTextToString } from '../lib/notes';
 import { addRelatedItem, buildSyncContext, type SyncContext, syncSingleItem } from '../lib/sync';
 import { fetchItemByKey } from '../lib/zoteroApi';
@@ -44,15 +53,15 @@ import {
   fetchFocusMetrics,
   fetchJournalMetric,
   fetchJournalMetrics,
+  fetchLibraryWids,
   fetchPaperMetrics,
   fetchSciteTallies,
   forgetSources,
   type JournalMetric,
   lastSourceChecks,
+  type LibraryWids,
   type MultiSourceResult,
-  normalizeDoi,
   type PaperMetrics,
-  registerAddedItem,
   type RelatedPaper,
   type SciteTally,
   setOpenAlexKeySource,
@@ -66,7 +75,8 @@ interface ItemData {
   citekey: string;
   title: string;
   doi: string;
-  year: string;
+  /** Set when the paper has a DOI RemNote didn't give this time (`doi` is then ''). */
+  doiUnread: boolean;
   zoteroKey: string;
   username: string;
   /** Epoch-ms (as string) of this doc's last per-item Sync; '' if never synced. */
@@ -91,6 +101,11 @@ interface NothingShown {
 /** A Refresh request older than this is ignored: its popup stopped waiting long ago (another pane that
  *  shows the page later must not answer it then). */
 const REFRESH_ANSWER_MS = 60_000;
+
+/** How often the menu checks which page it is on. */
+const PAGE_CHECK_MS = 500;
+/** When RemNote doesn't give the page, its DOI or the whole library: the waits before asking again. */
+const RETRY_MS = [1_000, 3_000, 10_000, 30_000];
 
 /** The debug popup's Refresh request (SESSION.citeRefresh). */
 interface RefreshRequest {
@@ -263,8 +278,8 @@ function BarTab({
   );
 }
 
-/** Stable per-paper key (DOI if present, else title) — used for the React key, selection set, and
- *  the adding/just-added maps. Mirrors semantic.ts's dedup identity. */
+/** Stable per-paper key (DOI if present, else title) — used for the React key, the selection set, and
+ *  the rows being added. Mirrors semantic.ts's dedup identity. */
 function rowKey(p: RelatedPaper): string {
   return p.doi ? `doi:${p.doi}` : `title:${(p.title || p.fallbackTitle || '').toLowerCase()}`;
 }
@@ -406,11 +421,13 @@ function RelatedRow({
   paper,
   scite,
   metrics,
+  relatedInLib,
   journal,
   inLib,
   remId,
   selected,
   adding,
+  notAdded,
   addable,
   pickerOpen,
   collections,
@@ -425,11 +442,15 @@ function RelatedRow({
   paper: RelatedPaper;
   scite?: SciteTally;
   metrics?: PaperMetrics;
+  /** How many of its related works are in the library: "3", "3+" when there may be more, '' for none. */
+  relatedInLib: string;
   journal?: JournalMetric;
   inLib: boolean;
   remId: string;
   selected: boolean;
   adding: boolean;
+  /** Why it was not added, when ＋Add or Bulk add just failed. */
+  notAdded?: string;
   addable: boolean;
   pickerOpen: boolean;
   collections: CollOption[] | null;
@@ -453,7 +474,8 @@ function RelatedRow({
     cites > 0 ||
     !!metrics?.topPercent ||
     !!metrics?.retracted ||
-    !!(metrics && (metrics.influential > 0 || metrics.relatedInLibrary > 0)) ||
+    !!(metrics && metrics.influential > 0) ||
+    !!relatedInLib ||
     !!journal ||
     !!scite;
   const hasLinks = !!paper.doi || paper.sources.length > 0 || links.some((l) => l.href);
@@ -602,12 +624,15 @@ function RelatedRow({
                   <Icon name="warn" size={12} /> Retracted
                 </span>
               )}
-              {metrics && metrics.relatedInLibrary > 0 && (
+              {relatedInLib && (
                 <span
                   style={{ color: 'var(--rn-clr-content-accent, #2f81f7)' }}
-                  title="OpenAlex 'related works' for this paper that are already in your library"
+                  title={
+                    "OpenAlex 'related works' for this paper that are already in your library" +
+                    (relatedInLib.endsWith('+') ? ' — at least: part of your library could not be looked up just now' : '')
+                  }
                 >
-                  ↔ {metrics.relatedInLibrary} in your library
+                  ↔ {relatedInLib} in your library
                 </span>
               )}
               {scite && <SciteRowCounts tally={scite} doi={paper.doi} />}
@@ -663,6 +688,9 @@ function RelatedRow({
                 ))}
               </span>
             </div>
+          )}
+          {notAdded && !inLib && (
+            <div style={{ marginTop: 2, color: 'var(--rn-clr-content-negative, #dc2626)' }}>{notAdded}</div>
           )}
           {pickerOpen && (
             <CollectionPicker
@@ -957,7 +985,7 @@ function ItemMenu() {
   // citations-bar critical path (its own effect below) so the bar paints without waiting on scite and
   // a failed scite fetch retries on revisit instead of being frozen into the cached union.
   const [sciteMap, setSciteMap] = useState<Map<string, SciteTally>>(new Map());
-  // Importance metrics (influential cites / top-percentile / retracted / related-in-library) per row,
+  // Importance metrics (influential cites / top-percentile / retracted / related works) per row,
   // by normalized DOI — fetched in the same off-critical-path effect as scite.
   const [metricsMap, setMetricsMap] = useState<Map<string, PaperMetrics>>(new Map());
   // Journal-level 2-yr mean citedness (OpenAlex) for the FOCUS paper's venue — fetched in the same
@@ -976,6 +1004,9 @@ function ItemMenu() {
   // Items per page (default 20, max 100); persists across tab switches.
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [adding, setAdding] = useState<Set<string>>(new Set());
+  // Why a row's paper was not added, by rowKey. Shown in the row as well as in the toast: RemNote shows one
+  // toast per plugin every ten seconds and drops the others.
+  const [notAdded, setNotAdded] = useState<Map<string, string>>(new Map());
   const [bulkBusy, setBulkBusy] = useState(false);
   // Collection picker: which Add button's picker is open (a rowKey, or 'bulk'); + the cached
   // full-path collection list (library-wide, loaded once).
@@ -984,9 +1015,12 @@ function ItemMenu() {
   // True when the collection load FAILED — kept distinct from "still null/loading" so the picker
   // shows a retry hint (not a permanent "No collections") and a re-open actually retries.
   const [collsError, setCollsError] = useState(false);
-  // rowKey → new remId for items added THIS session, so a row flips to "in library" (and shows up in
-  // the related list) immediately, without waiting for a refetch.
-  const [justAdded, setJustAdded] = useState<Map<string, string>>(new Map());
+  // The library as RemNote gives it: which of the listed papers are in it. Null until read.
+  const [library, setLibrary] = useState<Library | null>(null);
+  // Its papers' OpenAlex ids, for "↔ N in your library". Null until looked up.
+  const [libraryWids, setLibraryWids] = useState<LibraryWids | null>(null);
+  // Bumped to read the page again (see "Which page this is" below).
+  const [pageTick, setPageTick] = useState(0);
   // Cached SyncContext + the current item's Zotero collection keys (resolved once each).
   const ctxRef = useRef<SyncContext | null>(null);
   const hostColRef = useRef<{ key: string; cols: string[] } | null>(null);
@@ -1026,10 +1060,9 @@ function ItemMenu() {
           return '';
         }
       };
-      const [title, doi, year, zoteroKey, lastSyncedAt] = await Promise.all([
+      const [title, doi, zoteroKey, lastSyncedAt] = await Promise.all([
         get(SLOTS.title),
-        get(SLOTS.doi),
-        get(SLOTS.year),
+        paperDoi(rp, rem).catch(() => null),
         get(SLOTS.key),
         get(SLOTS.lastSyncedAt),
       ]);
@@ -1037,13 +1070,66 @@ function ItemMenu() {
       // (verified live 2026-06-13), so the web button stays disabled until the optional
       // "Zotero Username" setting is filled in.
       const username = String((await rp.settings.getSetting(SETTINGS.username).catch(() => '')) ?? '').trim();
-      return { documentId, citekey, title, doi, year, zoteroKey, username, lastSyncedAt, navAt, refreshAt };
+      return {
+        documentId,
+        citekey,
+        title,
+        doi: doi ?? '',
+        doiUnread: doi === null,
+        zoteroKey,
+        username,
+        lastSyncedAt,
+        navAt,
+        refreshAt,
+      };
     } catch (e) {
       if (!documentId) return null;
       return { documentId, missing: 'error', error: e instanceof Error ? e.message || e.name : String(e), navAt, refreshAt };
     }
-  }, []);
+  }, [pageTick]);
   const data: ItemData | null = tracked && !('missing' in tracked) ? tracked : null;
+
+  // Which page this is. RemNote can put another page under this same frame without a word: Incremental
+  // Everything's 🔄 Another swaps the paper in its queue, and no URL change follows, so the menu went on
+  // showing (and syncing) the paper before (R-070). So ask, and read the page again when it is another one.
+  const pageId = tracked?.documentId ?? '';
+  const pageNow = async (): Promise<string> =>
+    (await plugin.widget.getWidgetContext<WidgetLocation.DocumentBelowTitle>().catch(() => undefined))?.documentId ?? '';
+  useEffect(() => {
+    let asked = '';
+    const timer = setInterval(async () => {
+      const now = await pageNow();
+      if (now === pageId) asked = '';
+      else if (now && now !== asked) {
+        asked = now;
+        setPageTick((t) => t + 1);
+      }
+    }, PAGE_CHECK_MS);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageId, plugin]);
+  // Before anything is written for the paper shown: is it still the one on the page?
+  const stillHere = async (): Promise<boolean> => {
+    const now = await pageNow();
+    if (!now || now === pageId) return true;
+    setPageTick((t) => t + 1);
+    await plugin.app.toast('Another paper took this place, so nothing was done. Press again once the menu shows it.');
+    return false;
+  };
+  // RemNote didn't give the page or its DOI (it may have only just started): ask again a few times. A try
+  // counts once it is made — another read of the page meanwhile starts the wait again.
+  const retries = useRef({ pageId: '', done: 0 });
+  useEffect(() => {
+    if (!tracked) return;
+    const failed = 'missing' in tracked ? tracked.missing !== 'not-item' : tracked.doiUnread;
+    if (!failed || retries.current.pageId !== pageId) retries.current = { pageId, done: 0 };
+    if (!failed || retries.current.done >= RETRY_MS.length) return;
+    const timer = setTimeout(() => {
+      retries.current.done += 1;
+      setPageTick((t) => t + 1);
+    }, RETRY_MS[retries.current.done]);
+    return () => clearTimeout(timer);
+  }, [tracked, pageId]);
 
   // "Remzot: Debug Citations Bar"'s Refresh for this page, answered once the tracker above has read the
   // page again: drop the cached lists (stopping a lookup under way) and ask the sources again. A request
@@ -1059,43 +1145,60 @@ function ItemMenu() {
     if (refreshAt < mountedAtRef.current || Date.now() - refreshAt > REFRESH_ANSWER_MS) return;
     if (pageDoi) {
       forgetSources(pageDoi);
+      forgetLibrary();
       setAskTick((t) => t + 1);
     }
     setAnsweredRefresh(refreshAt);
   }, [refreshAt, answeredRefresh, pageDoi]);
 
-  // Collapse the open list + drop this-session adds whenever the underlying document changes.
-  const docKey = data?.zoteroKey ?? '';
+  // Collapse the open list whenever the underlying document changes.
   useEffect(() => {
     setOpenList(null);
-    setJustAdded(new Map());
     setPickerFor(null);
-  }, [docKey]);
+  }, [pageId]);
 
   // Papers that "Remzot: Convert Inline Citations" just added (its popup is another iframe, with its
-  // own caches): flip their rows to "✓ In library" here too, without a refetch.
-  const addedByConvert = useTrackerPlugin<{ doi: string; remId: string; name: string }[]>(
-    async (rp) =>
-      ((await rp.storage.getSession(SESSION.addedPapers).catch(() => undefined)) as { doi: string; remId: string; name: string }[] | undefined) ?? [],
+  // own caches): their rows turn "✓ In library" here too.
+  const addedByConvert = useTrackerPlugin<{ doi: string; remId: string }[]>(
+    async (rp) => ((await rp.storage.getSession(SESSION.addedPapers).catch(() => undefined)) as { doi: string; remId: string }[] | undefined) ?? [],
     []
   );
+
+  // Read the library: on every page change (a paper may have been synced or deleted since), and again after
+  // a while when RemNote didn't give all of it. The last reading to begin is the one that counts, unless
+  // RemNote gave it no Zotero › Items: then the one before still holds.
+  const libraryRun = useRef(0);
+  const rereadLibrary = async (): Promise<Library> => {
+    const run = ++libraryRun.current;
+    const now = await readLibrary(plugin);
+    if (run === libraryRun.current) setLibrary((l) => (now.items || !l?.items ? now : l));
+    return now;
+  };
+  const navAt = tracked?.navAt ?? 0;
   useEffect(() => {
-    if (!addedByConvert?.length) return;
-    for (const a of addedByConvert) registerAddedItem(a.doi, a.remId, a.name);
-    setJustAdded((m) => {
-      const next = new Map(m);
-      for (const a of addedByConvert) {
-        const doi = normalizeDoi(a.doi);
-        if (doi) next.set(`doi:${doi}`, a.remId);
+    if (!pageDoi) return;
+    for (const a of addedByConvert ?? []) noteAdded(a.doi, a.remId);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const read = async (tries: number): Promise<void> => {
+      const now = await rereadLibrary();
+      if (!stopped && !isComplete(now) && tries < RETRY_MS.length) {
+        timer = setTimeout(() => void read(tries + 1), RETRY_MS[tries]);
       }
-      return next;
-    });
-  }, [addedByConvert, docKey]);
+    };
+    void read(0);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageId, pageDoi, navAt, askTick, addedByConvert, plugin]);
 
   // Reset list-scoped controls whenever the open list changes (incl. closing). Selection keys could
   // collide across lists, and search/sort/page are per-list.
   useEffect(() => {
     setSelected(new Set());
+    setNotAdded(new Map());
     setQuery('');
     setScope('title');
     setScopeOpen(false);
@@ -1117,10 +1220,9 @@ function ItemMenu() {
     return () => document.removeEventListener('mousedown', close);
   }, [scopeOpen]);
 
-  // Citations bar: fetch the doc's reference/citation counts from all 4 sources (by DOI) + the
-  // related-library matches. Runs per DOI; the `cancelled` guard discards results if the user
-  // navigates away mid-fetch. fetchAllSources + the library index are module-cached, so this is one
-  // burst of requests per item per session.
+  // Citations bar: fetch the doc's reference/citation counts from all 4 sources (by DOI). Runs per DOI;
+  // the `cancelled` guard discards results if the user navigates away mid-fetch. fetchAllSources is
+  // module-cached, so this is one burst of requests per item per session.
   const doi = data?.doi ?? '';
   useEffect(() => {
     if (!doi) {
@@ -1182,7 +1284,7 @@ function ItemMenu() {
     });
     // Metrics only matter for the rows, so skip until the lists' DOIs are loaded.
     if (res) {
-      void fetchPaperMetrics(dois, plugin).then((m) => {
+      void fetchPaperMetrics(dois).then((m) => {
         if (!cancelled) setMetricsMap(m);
       });
       // Per-row journal metrics (batched) — needed for the "Highest journal impact" sort, and shown
@@ -1194,7 +1296,20 @@ function ItemMenu() {
     return () => {
       cancelled = true;
     };
-  }, [doi, semResult, plugin]);
+  }, [doi, semResult]);
+
+  // The library's OpenAlex ids, for the rows' "↔ N in your library": whenever the library is read, since it
+  // may come later than the lists, and grows with each Add.
+  useEffect(() => {
+    if (!semResult || !library?.byDoi.size) return;
+    let cancelled = false;
+    void fetchLibraryWids(plugin, [...library.byDoi.keys()]).then((w) => {
+      if (!cancelled) setLibraryWids(w);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [semResult, library, plugin]);
 
   // The paper's own chips (⚠ Retracted, influential, ★ top %) from its own metrics, asked for as soon as
   // the page opens — not only from the rows' batch, which took ~2 minutes on a widely cited paper (R-025).
@@ -1228,13 +1343,17 @@ function ItemMenu() {
   // "Related" tab: topically-related works (OpenAlex related_works ∪ S2 recommendations — NOT
   // citation-linked).
   const relatedWorks = semForDoc.result?.relatedWorks ?? [];
-  // A row counts as in-library if a synced doc has its DOI OR we added it this session.
-  const effInLib = (p: RelatedPaper): boolean => p.inLibrary || justAdded.has(rowKey(p));
-  const effRemId = (p: RelatedPaper): string => justAdded.get(rowKey(p)) ?? p.remId;
+  /** The listed paper's page in the library; undefined when it has none. */
+  const pageOf = (p: RelatedPaper): string | undefined => (p.doi ? library?.byDoi.get(p.doi) : undefined);
+  /** How many of a listed paper's related works are in the library, as its row shows it (RelatedRow). */
+  const relatedInLib = (m?: PaperMetrics): string => {
+    const found = m?.related.filter((id) => libraryWids?.ids.has(id)).length;
+    return found ? `${found}${libraryWids?.all && library && isComplete(library) ? '' : '+'}` : '';
+  };
+  const libInfo = library ? libraryInfo(library) : undefined;
 
-  // "In Library" = (refs ∪ cites ∪ relatedWorks) currently in the library — recomputed locally (incl.
-  // justAdded) so a just-added paper appears immediately. Each carries its RELATIONSHIP to the current
-  // item: "cited by this" (a reference of it), "cites this" (a citation of it), and/or "related".
+  // "In Library" = (refs ∪ cites ∪ relatedWorks) currently in the library. Each carries its RELATIONSHIP to
+  // the current item: "cited by this" (a reference of it), "cites this" (a citation of it), and/or "related".
   const inLibrary = useMemo(() => {
     const refKeys = new Set(refs.map(rowKey));
     const citeKeys = new Set(cites.map(rowKey));
@@ -1243,7 +1362,7 @@ function ItemMenu() {
     const out: RelatedPaper[] = [];
     for (const p of [...refs, ...cites, ...relatedWorks]) {
       const k = rowKey(p);
-      if (!(p.inLibrary || justAdded.has(k)) || seen.has(k)) continue;
+      if (!pageOf(p) || seen.has(k)) continue;
       seen.add(k);
       const rel: string[] = [];
       if (refKeys.has(k)) rel.push('cited by this');
@@ -1254,7 +1373,8 @@ function ItemMenu() {
       out.push({ ...p, order: out.length, relationship: rel.join(' · ') });
     }
     return out;
-  }, [refs, cites, relatedWorks, justAdded]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refs, cites, relatedWorks, library]);
 
   // A very widely cited paper's Citations list is cut short (R-047): how many works cite it (OpenAlex's
   // count — from the lookup, else from the paper's own metrics) and why, in words, for the tab and the list.
@@ -1268,7 +1388,6 @@ function ItemMenu() {
   // been asking the sources.
   // Every page change makes it write again (navAt), so a report older than the latest page change shows
   // the menu didn't draw that page since — gone from the page, or frozen.
-  const pageId = tracked?.documentId ?? '';
   const menuReport: Omit<MenuState, 'at'> | null = !tracked
     ? null
     : 'missing' in tracked
@@ -1283,6 +1402,7 @@ function ItemMenu() {
         counts: { references: refs.length, inLibrary: inLibrary.length, citations: cites.length, related: relatedWorks.length },
         askedAt: semForDoc.checks?.at,
         failed: semForDoc.checks ? failedSources(semForDoc.checks.checks) : semForDoc.error ? [semForDoc.error] : [],
+        library: libInfo,
         citationsCut: cut ? { total: citeTotal, note: cutNote, ocTimedOut: !!cut.openCitations?.timedOut } : undefined,
         navAt: tracked.navAt,
       };
@@ -1312,7 +1432,7 @@ function ItemMenu() {
   // Bulk-add will operate on. Drives the Bulk-add button's enabled state + label so they can't
   // overstate what a click does (e.g. when a checked row became in-library after selection).
   const selectableSelected = baseList.filter(
-    (p) => selected.has(rowKey(p)) && !!p.doi && !effInLib(p)
+    (p) => selected.has(rowKey(p)) && !!p.doi && !pageOf(p)
   ).length;
 
   // filter → sort → paginate (each render; lists are at most a few hundred rows).
@@ -1407,6 +1527,7 @@ function ItemMenu() {
     }
     setSyncing(true);
     try {
+      if (!(await stillHere())) return;
       const rem = await plugin.rem.findOne(data.documentId);
       if (!rem) {
         await plugin.app.toast('Could not find this document to sync.');
@@ -1482,37 +1603,46 @@ function ItemMenu() {
     setPage(1);
   };
 
-  // Add one paper to Zotero + RemNote, marking it in-library locally on success (so the row flips
-  // without a refetch). Returns the result; the caller toasts. Never throws.
+  // Add one paper to Zotero + RemNote — unless it has a page already; its row then turns "✓ In library".
+  // Returns the result, for the caller to toast; null when the row is being added already. Never throws.
   const addOne = async (
     paper: RelatedPaper,
     ctx: SyncContext,
     collectionKeys: string[]
-  ): Promise<{ ok: boolean; message: string }> => {
+  ): Promise<{ ok: boolean; had?: boolean; message: string } | null> => {
     const k = rowKey(paper);
     // Synchronous re-entrancy guard (closes the double-click / Add-then-Bulk window before any await).
-    if (addingRef.current.has(k) || effInLib(paper)) return { ok: false, message: '' };
+    if (addingRef.current.has(k)) return null;
     addingRef.current.add(k);
     setAdding((s) => new Set(s).add(k));
+    const sayWhy = (why?: string): void =>
+      setNotAdded((m) => {
+        const n = new Map(m);
+        if (why) n.set(k, why);
+        else n.delete(k);
+        return n;
+      });
+    sayWhy();
     try {
       const res = await addRelatedItem(plugin, paper, ctx, { collectionKeys });
-      if (res.ok && res.remId) {
-        const remId = res.remId;
-        setJustAdded((m) => new Map(m).set(k, remId));
+      if (!res.ok) sayWhy(res.message);
+      await rereadLibrary();
+      if (res.ok) {
         setSelected((s) => {
           const n = new Set(s);
           n.delete(k);
           return n;
         });
-        registerAddedItem(paper.doi, remId, paper.title || paper.fallbackTitle || '');
       }
-      return { ok: res.ok, message: res.message };
+      return { ok: res.ok, had: res.outcome === 'existing-doc', message: res.message };
     } catch (err) {
       // addRelatedItem returns {ok:false} for normal failures; a throw is unexpected (e.g. bad
       // creds, already toasted by a lower layer).
       console.error('Remzot add-related failed:', err);
       const toasted = (err as { toasted?: boolean } | null)?.toasted;
-      return { ok: false, message: toasted ? '' : `Add failed: ${err instanceof Error ? err.message : String(err)}` };
+      const why = `Add failed: ${err instanceof Error ? err.message : String(err)}`;
+      sayWhy(why);
+      return { ok: false, message: toasted ? '' : why };
     } finally {
       addingRef.current.delete(k);
       setAdding((s) => {
@@ -1525,22 +1655,23 @@ function ItemMenu() {
 
   const onAdd = async (paper: RelatedPaper): Promise<void> => {
     const k = rowKey(paper);
-    if (addingRef.current.has(k) || effInLib(paper)) return;
+    if (addingRef.current.has(k) || pageOf(paper)) return;
     if (!paper.doi) {
       await plugin.app.toast("This paper has no DOI — can't add it automatically.");
       return;
     }
+    if (!(await stillHere())) return;
     const ctx = await getCtx();
     const collectionKeys = await getHostCollectionKeys();
     const res = await addOne(paper, ctx, collectionKeys);
-    if (res.message) await plugin.app.toast(res.message);
+    if (res?.message) await plugin.app.toast(res.message);
   };
 
   // Bulk-add all selected addable rows. `collectionKeys` undefined → the current item's collection(s)
   // (the plain Bulk-add button); a specific key array → the chevron's collection picker.
   const runBulkAdd = async (collectionKeys?: string[]): Promise<void> => {
     if (bulkBusy) return;
-    const targets = baseList.filter((p) => selected.has(rowKey(p)) && !!p.doi && !effInLib(p));
+    const targets = baseList.filter((p) => selected.has(rowKey(p)) && !!p.doi && !pageOf(p));
     if (targets.length <= 1) {
       // Shouldn't happen now that the button gates on `selectableSelected`, but if the selection
       // changed between render and click, tell the user instead of silently doing nothing.
@@ -1549,17 +1680,26 @@ function ItemMenu() {
     }
     setBulkBusy(true);
     try {
+      if (!(await stillHere())) return;
       const ctx = await getCtx();
       const keys = collectionKeys ?? (await getHostCollectionKeys());
       let ok = 0;
-      let fail = 0;
+      let had = 0;
+      const failures: string[] = [];
       // Sequential — be polite to Citoid/Zotero and give per-row ✓/Adding… feedback.
       for (const paper of targets) {
         const res = await addOne(paper, ctx, keys);
-        if (res.ok) ok += 1;
-        else fail += 1;
+        if (!res) continue; // its own ＋Add is at work on it
+        if (res.had) had += 1;
+        else if (res.ok) ok += 1;
+        else failures.push(res.message);
       }
-      await plugin.app.toast(`Bulk add: ${ok} added${fail ? `, ${fail} failed` : ''}.`);
+      const unfiled = collectionKeys?.length ? ' (not filed in the collection you picked)' : '';
+      const why = failures.find(Boolean); // '' = toasted already
+      await plugin.app.toast(
+        `Bulk add: ${ok} added${had ? `, ${had} already in your library${unfiled}` : ''}${failures.length ? `, ${failures.length} failed` : ''}.` +
+          (why ? ` ${failures.length > 1 ? 'The first: ' : ''}${why}` : '')
+      );
     } finally {
       setBulkBusy(false);
     }
@@ -1600,10 +1740,11 @@ function ItemMenu() {
       return;
     }
     const paper = baseList.find((p) => rowKey(p) === target);
-    if (!paper) return;
+    if (!paper || !(await stillHere())) return;
     const ctx = await getCtx();
     const res = await addOne(paper, ctx, collectionKeys);
-    if (res.message) await plugin.app.toast(res.message);
+    const note = res?.had && collectionKey ? ' It was not filed in the collection you picked.' : '';
+    if (res?.message) await plugin.app.toast(res.message + note);
   };
 
   // scite tally for the focus paper (the header pill) — undefined while loading / no scite record.
@@ -1736,8 +1877,9 @@ function ItemMenu() {
               onClick={() => setOpenList((o) => (o === 'refs' ? null : 'refs'))}
             />
             <BarTab
-              count={countText(inLibrary)}
+              count={semLoading ? '…' : inLibraryText(inLibrary.length, libInfo)}
               label="In Library"
+              title={(libInfo && libraryText(libInfo).flaw) || undefined}
               active={openList === 'inlib'}
               disabled={semLoading || inLibrary.length === 0}
               onClick={() => setOpenList((o) => (o === 'inlib' ? null : 'inlib'))}
@@ -1804,21 +1946,24 @@ function ItemMenu() {
             ) : (
               <ul key={openList} className="list-none m-0 p-0 mt-2">
                 {shown.map((p, i) => {
-                  const inLib = effInLib(p);
+                  const remId = pageOf(p);
                   const k = rowKey(p);
+                  const metrics = p.doi ? metricsMap.get(normalizeDoi(p.doi)) : undefined;
                   return (
                     <RelatedRow
                       key={k}
                       index={pageStart + i + 1}
                       paper={p}
                       scite={p.doi ? sciteMap.get(normalizeDoi(p.doi)) : undefined}
-                      metrics={p.doi ? metricsMap.get(normalizeDoi(p.doi)) : undefined}
+                      metrics={metrics}
+                      relatedInLib={relatedInLib(metrics)}
                       journal={p.doi ? journalMap.get(normalizeDoi(p.doi)) : undefined}
-                      inLib={inLib}
-                      remId={effRemId(p)}
+                      inLib={!!remId}
+                      remId={remId ?? ''}
                       selected={selected.has(k)}
                       adding={adding.has(k)}
-                      addable={!!p.doi && !inLib}
+                      notAdded={notAdded.get(k)}
+                      addable={!!p.doi && !remId}
                       pickerOpen={pickerFor === k}
                       collections={colls}
                       collsError={collsError}

@@ -54,6 +54,7 @@ import {
   safeRichTextToString,
 } from './notes';
 import type { SyncLog } from './log';
+import { findItemsParent, normalizeDoi, noteAdded, readLibrary, textOf } from './library';
 
 /** RemNote's Link powerup (`BuiltInPowerupCodes.Link`): an inline web link names a rem carrying it, with the address in its URL slot. */
 const LINK_POWERUP = 'b';
@@ -431,13 +432,6 @@ async function describeRem(plugin: RNPlugin, rem: PluginRem): Promise<string> {
     bits.push('children=?');
   }
   return bits.join(', ');
-}
-
-/** Find the existing `Items` Rem without creating anything; undefined if absent. */
-export async function findItemsParent(plugin: RNPlugin): Promise<PluginRem | undefined> {
-  const root = await plugin.rem.findByName([HIERARCHY.root], null);
-  if (!root) return undefined;
-  return (await plugin.rem.findByName([HIERARCHY.items], root._id)) ?? undefined;
 }
 
 /** Find (or create) the `Zotero / Items` document hierarchy and return the `Items` Rem. */
@@ -3551,42 +3545,47 @@ export async function syncSingleItem(
 export interface AddRelatedOpts {
   /** Zotero collection keys to file the new item under (e.g. the current item's collections). */
   collectionKeys?: string[];
-  /** Looks up an existing Zotero/Items doc by Zotero item key. When the DOI is already in Zotero and
-   *  this returns a doc, that doc is used as it is — no second doc, no collection change. (Convert
-   *  Inline Citations passes its library index, which also catches docs whose DOI slot is empty.) */
-  findDoc?: (itemKey: string) => string | undefined | Promise<string | undefined>;
 }
 
 /** Outcome of adding one related paper. */
 export interface AddRelatedResult {
   ok: boolean;
-  /** The new Remnote doc's rem id (when ok). */
+  /** The Remnote doc's rem id (when ok). */
   remId?: string;
   /** The new Zotero item key (set even if the Remnote-doc step then failed). */
   key?: string;
   /** What happened when ok: added to Zotero and RemNote, an existing Zotero item given its RemNote
-   *  doc, or an existing doc (from `findDoc`) used as it is. */
+   *  doc, or an existing doc used as it is. */
   outcome?: 'created' | 'adopted' | 'existing-doc';
   /** Human-readable summary suitable for a toast. */
   message: string;
 }
 
+/** The pages in Items by this name. Goes through Items' own list: RemNote's `findByName` goes by a stored key,
+ *  and can miss a page that was moved right after it was named, as `createItemDoc` does. */
+async function pagesNamed(plugin: RNPlugin, items: PluginRem, name: string): Promise<PluginRem[]> {
+  const named: PluginRem[] = [];
+  for (const page of await items.getChildrenRem()) {
+    if ((await textOf(plugin, page.text)).trim() === name && !(await isStructuralRem(page))) named.push(page);
+  }
+  return named;
+}
+
 /**
- * Add a single related paper (a reference/citation row) to BOTH Zotero and Remnote, by its DOI:
- *   0) DEDUP: if the DOI is already in the Zotero library, reuse that item (don't POST a duplicate)
- *      — the widget's local in-library gate misses items on a partially-loaded KB.
+ * Add a single related paper (a reference/citation row) to BOTH Zotero and Remnote, by its DOI — and never
+ * a second time: when it can't be told whether you have the paper, nothing is added (R-069).
+ *   0) DEDUP: a page in Zotero/Items with this DOI is used as it is. Else, if the DOI is already in the
+ *      Zotero library, reuse that item (don't POST a duplicate), and its page if it has one.
  *   1) Else Citoid (Wikipedia) resolves the DOI → a ready Zotero item.
  *   2) POST it to the user's Zotero library (filed into `opts.collectionKeys` if given).
  *   3) Re-fetch the (created or existing) item and run the SAME create path the bulk sync uses
- *      (`createItemDoc`) to make the `Zotero/Items` doc.
+ *      (`createItemDoc`) to make the `Zotero/Items` doc — or link the page that is already there under the
+ *      item's name but has no Zotero key, as the sync's Will match does.
  *
- * Requires a DOI (Citoid is DOI-keyed). Returns `{ok:false, message}` for every failure WITHOUT
- * throwing (no DOI, Citoid 404, Zotero create failure, read-back miss, powerup not registered), so
- * the UI can toast a single clear message. Does NOT touch the global push baseline.
- *
- * Note: when it reuses an existing Zotero item whose RemNote doc just wasn't loaded locally, this
- * may create a second doc for that key; the bulk sync's duplicate-key guard then keeps the oldest —
- * an acceptable, self-healing transient, far better than a duplicate ZOTERO item.
+ * Requires a DOI (Citoid is DOI-keyed). Returns `{ok:false, message}` for every failure (no DOI, RemNote or
+ * Zotero not answering, Citoid 404, Zotero create failure, read-back miss, powerup not registered), so the UI
+ * can toast a single clear message; it throws only what a lower layer has toasted already (missing
+ * credentials, an item that can't be fetched). Does NOT touch the global push baseline.
  */
 export async function addRelatedItem(
   plugin: RNPlugin,
@@ -3599,8 +3598,37 @@ export async function addRelatedItem(
   const title = paper.title || 'This paper';
   if (!paper.doi?.trim()) return { ok: false, message: `"${title}" has no DOI — can't add it automatically.` };
 
-  // 0) Authoritative dedup: reuse an existing Zotero item with this DOI rather than POST a duplicate.
-  let item: ZoteroItem | null = await findZoteroItemByDoi(plugin, paper.doi, log, paper.title);
+  // 0) Is it in the library? Asked now: the list it was picked from may be older than its page, or drawn
+  //    before RemNote gave the whole library.
+  const library = await readLibrary(plugin);
+  const had = library.byDoi.get(normalizeDoi(paper.doi));
+  if (had) return { ok: true, remId: had, outcome: 'existing-doc', message: `"${title}" is already in your library.` };
+  if (!library.items) {
+    return {
+      ok: false,
+      message:
+        "RemNote didn't give Zotero › Items, so nothing was added. Try again in a moment. " +
+        '(If you have no such page yet, Remzot: Open Zotero Sync makes it.)',
+    };
+  }
+  const unknown = library.unread.find((p) => !p.key);
+  if (unknown) {
+    return {
+      ok: false,
+      message: `RemNote didn't give your page "${unknown.name}" just now, and it may be this paper, so "${title}" was not added. Try again in a moment.`,
+    };
+  }
+  const powerup = await plugin.powerup.getPowerupByCode(ZOTERO_ITEM_POWERUP);
+  if (!powerup) return { ok: false, message: 'The Zotero Item powerup is not registered, so nothing was added — reload the plugin.' };
+
+  //    … or in Zotero? The papers whose DOI RemNote didn't give are asked for by key.
+  let item: ZoteroItem | null;
+  try {
+    item = await findZoteroItemByDoi(plugin, paper.doi, log, paper.title, library.unread.map((p) => p.key));
+  } catch (err) {
+    if ((err as { toasted?: boolean }).toasted) throw err;
+    return { ok: false, message: `Couldn't check whether "${title}" is in Zotero already (${errMsg(err)}), so it was not added. Try again in a moment.` };
+  }
   const adopted = !!item;
 
   if (!item) {
@@ -3640,19 +3668,34 @@ export async function addRelatedItem(
     }
   }
 
-  // Already in Zotero AND in RemNote (a doc the caller's DOI lookup missed): use that doc as it is.
-  if (adopted && opts.findDoc) {
-    const existing = await opts.findDoc(item.key);
-    if (existing) {
-      log?.log('apply', `${item.key} is already in Zotero and RemNote (doc ${existing}) — used as it is.`);
-      return {
-        ok: true,
-        remId: existing,
-        key: item.key,
-        outcome: 'existing-doc',
-        message: `"${displayName(item)}" is already in Zotero and Remnote.`,
-      };
+  // Its page, if it has one: by its key (RemNote didn't give the page's DOI), or by its name. A page by that name
+  // without a key is one made by hand or by a citation picker, or by an Add cut short: it becomes the
+  // paper's page. A second page beside it would leave it for the next sync to put under Will delete.
+  let existing = library.byKey.get(item.key);
+  let unlinked: PluginRem | undefined;
+  try {
+    for (const page of existing ? [] : await pagesNamed(plugin, library.items, displayName(item))) {
+      const key = await storedKey(page);
+      if (key === item.key) existing = page._id;
+      else if (!key && !(unlinked && unlinked.createdAt <= page.createdAt)) unlinked = page;
     }
+  } catch (err) {
+    return {
+      ok: false,
+      key: item.key,
+      message: `"${title}" is in Zotero, but RemNote couldn't say whether it has a page (${errMsg(err)}), so none was made. Try again in a moment.`,
+    };
+  }
+  if (existing) {
+    log?.log('apply', `${item.key} is already in Zotero and RemNote (doc ${existing}) — used as it is.`);
+    noteAdded(paper.doi, existing);
+    return {
+      ok: true,
+      remId: existing,
+      key: item.key,
+      outcome: 'existing-doc',
+      message: `"${displayName(item)}" is already in Zotero and Remnote.`,
+    };
   }
 
   // If the item ALREADY existed in Zotero (adopted) and we have target collection(s) — from the
@@ -3674,21 +3717,24 @@ export async function addRelatedItem(
   }
 
   // Build the Remnote doc from the created-or-existing item (shared tail).
-  const parent = await ensureItemsParent(plugin);
-  const powerup = await plugin.powerup.getPowerupByCode(ZOTERO_ITEM_POWERUP);
-  if (!powerup) {
-    return { ok: false, key: item.key, message: 'Added to Zotero, but the Zotero Item powerup is not registered — reload the plugin.' };
-  }
   try {
-    const { rem } = await createItemDoc(plugin, ctx, item, parent, powerup, Date.now(), log);
+    let rem = unlinked;
+    if (rem) await finishItemDoc(plugin, ctx, rem, item, powerup, Date.now(), log);
+    else ({ rem } = await createItemDoc(plugin, ctx, item, library.items, powerup, Date.now(), log));
+    noteAdded(paper.doi, rem._id);
+    const name = displayName(item);
     return {
       ok: true,
       remId: rem._id,
       key: item.key,
       outcome: adopted ? 'adopted' : 'created',
-      message: adopted
-        ? `"${displayName(item)}" is already in Zotero — linked it into Remnote.`
-        : `Added "${displayName(item)}" to Zotero and Remnote.`,
+      message: unlinked
+        ? adopted
+          ? `"${name}" is already in Zotero and had a page in Remnote — linked the two.`
+          : `Added "${name}" to Zotero and linked it to the page it had in Remnote.`
+        : adopted
+        ? `"${name}" is already in Zotero — linked it into Remnote.`
+        : `Added "${name}" to Zotero and Remnote.`,
     };
   } catch (err) {
     return {

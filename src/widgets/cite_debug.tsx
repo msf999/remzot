@@ -8,13 +8,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   answerText,
   type CheckState,
-  citationsCountText,
   clock,
+  countsText,
   countMenus,
   doiAsWritten,
   doiToAsk,
   duration,
   type Level,
+  libraryInfo,
+  libraryText,
   type MenuState,
   menusText,
   menuStateKey,
@@ -30,6 +32,7 @@ import {
   zoteroText,
 } from '../lib/citeDebug';
 import { SESSION, SETTINGS } from '../lib/consts';
+import { forgetLibrary, readLibrary } from '../lib/library';
 import { checkSources, setOpenAlexKeySource, sourceOutcome, type SourceCheck } from '../lib/semantic';
 
 /** Copy text to the clipboard, falling back to a hidden textarea + execCommand. */
@@ -165,8 +168,12 @@ function CiteDebug() {
       put({ page });
       if (!page.found || !page.isItem) return put({ finished: true });
       put({ menus: await countMenus(plugin) });
+      forgetLibrary();
+      const reading = readLibrary(plugin);
       const doi = await readDoi(plugin, id, page.key);
       put({ doi });
+      const library = await reading;
+      put({ library: libraryInfo(library) });
       const ask = doiToAsk(doi);
       if (!ask) return put({ finished: true });
       const shown = doiAsWritten(doi);
@@ -174,7 +181,7 @@ function CiteDebug() {
       put({ openAlexKey: !!String(key ?? '').trim() });
       const startedAt = Date.now();
       put({ sources: { doi: ask, shown, checks: [], counts: null, startedAt } });
-      const res = await checkSources(ask, {
+      const res = await checkSources(ask, library.byDoi, {
         timeoutMs: SOURCE_TIME_LIMIT_MS,
         onProgress: (checks) =>
           put({ sources: { doi: ask, shown, checks: checks.map((c) => ({ ...c, statuses: [...c.statuses] })), counts: null, startedAt } }),
@@ -364,6 +371,14 @@ function CiteDebug() {
           </Section>
         )}
 
+        {state?.library && (
+          <Section title="Your library, as RemNote gives it now">
+            <Row label="In Library goes by" tone={libraryText(state.library).flaw ? 'warn' : undefined}>
+              {libraryText(state.library).text}
+            </Row>
+          </Section>
+        )}
+
         {state?.finished && page?.isItem && d && !src && (
           <Section title="The sources">
             <Row label="Asked">no — there is no DOI to ask about</Row>
@@ -397,11 +412,10 @@ function CiteDebug() {
             </table>
             {src.counts ? (
               <div style={{ marginTop: '0.4rem' }}>
-                The bar would show: References {src.counts.references.toLocaleString()} · Citations{' '}
-                {citationsCountText(src.counts.citations, src.citationsCut)} · Related {src.counts.related.toLocaleString()}{' '}
-                <span className="rn-clr-content-secondary">
-                  (In Library isn&apos;t counted here{ranOutOfTime(src.checks) ? '; a source that ran out of time counts as 0' : ''})
-                </span>
+                The bar would show: {countsText(src.counts, state?.library, src.citationsCut)}
+                {ranOutOfTime(src.checks) && (
+                  <span className="rn-clr-content-secondary"> (a source that ran out of time counts as 0)</span>
+                )}
               </div>
             ) : (
               <div className="rn-clr-content-secondary" style={{ marginTop: '0.4rem' }}>

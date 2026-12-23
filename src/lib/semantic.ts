@@ -24,18 +24,12 @@
  */
 import type { RNPlugin } from '@remnote/plugin-sdk';
 import { numberReferences } from './citations';
-import { HIERARCHY, SLOTS, ZOTERO_ITEM_POWERUP } from './consts';
-import { safeRichTextToString } from './notes';
+import { STORAGE } from './consts';
+import { normalizeDoi, readLibrary } from './library';
 
 /** Short source labels shown per item, e.g. "(Semantic, Crossref)". */
 export type SourceName = 'Semantic' | 'Crossref' | 'OpenAlex' | 'OpenCitations';
 export const ALL_SOURCES: SourceName[] = ['Semantic', 'Crossref', 'OpenAlex', 'OpenCitations'];
-
-/** A synced item doc, for the DOI→doc index. */
-export interface LibDoc {
-  remId: string;
-  name: string;
-}
 
 /** One source's clickable landing page for a work (the "(Semantic, OpenAlex)" links). */
 export interface SourceLink {
@@ -77,24 +71,19 @@ export interface RelatedPaper {
   /** Insertion index in the merged union (= the "Default" sort order). For references this is
    *  Crossref-first, so it approximates the in-document reference-list order. */
   order: number;
-  /** True if a synced `Zotero/Items` doc has this DOI. */
+  /** True if a synced `Zotero/Items` doc has this DOI — as of the lookup, for the order in which details are
+   *  looked up. The on-page menu asks the library itself (lib/library.ts). */
   inLibrary: boolean;
-  /** The library doc's rem id (for navigation) when inLibrary; '' otherwise. */
-  remId: string;
   /** Relationship of this paper TO the current item, shown on the "In Library" tab — a "·"-joined
    *  subset of "cited by this" (it's a reference), "cites this" (it's a citation), "related" (an
    *  OpenAlex/S2 related work). Set only on the widget's In-Library copies. */
   relationship?: string;
 }
 
-/** A paper's reference/citation union, the in-library subset, and topically-related works. */
+/** A paper's references, the works citing it, and topically-related works. */
 export interface MultiSourceResult {
   references: RelatedPaper[];
   citations: RelatedPaper[];
-  /** (references ∪ citations) that are in the library, deduped. NOTE: the widget recomputes its own
-   *  richer "In Library" list (also folding in `relatedWorks` + relationship labels); this field is
-   *  kept only for `registerAddedItem`'s in-place flip. */
-  related: RelatedPaper[];
   /** Topically-related works (NOT citation-linked) — the union of OpenAlex `related_works` + Semantic
    *  Scholar recommendations, deduped. Drives the "Related" tab. */
   relatedWorks: RelatedPaper[];
@@ -139,16 +128,6 @@ const SEMANTIC_LIST_LIMIT = 1000; // S2/OpenCitations single-page list cap.
 const SEMANTIC_REC_LIMIT = 50; // S2 recommendations ("Related" tab) cap (endpoint max 500).
 
 // ───────────────────────── DOI helpers ─────────────────────────
-
-/** Normalize a DOI for matching: lowercase, strip a doi.org/dx/www prefix + trailing slashes. */
-export function normalizeDoi(raw: string | undefined | null): string {
-  if (!raw) return '';
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\/(www\.|dx\.)?doi\.org\//, '')
-    .replace(/\/+$/, '');
-}
 
 /** Encode a DOI for a URL PATH segment: keep "/" raw (all four APIs want it unescaped; %2F is
  *  unreliable), percent-encode other URL-significant chars (#, ?, &, <, >, space, …). */
@@ -352,7 +331,6 @@ function onOpenAlexKeyChange(): void {
   cache.clear();
   metricsCache.clear();
   focusMetricsCache.clear();
-  libraryWidsPromise = null;
 }
 
 /** One read of the setting. Only the read still pending when it answers updates the cache. */
@@ -768,7 +746,7 @@ async function openCitationsList(doi: string, kind: 'references' | 'citations', 
  *  (or by lowercased title when a work has no DOI); keep the richest metadata across sources. */
 function mergeUnique(
   tagged: { source: SourceName; papers: RawPaper[] }[],
-  index: Map<string, LibDoc>,
+  index: Map<string, string>,
   selfDoi: string
 ): RelatedPaper[] {
   const self = normalizeDoi(selfDoi);
@@ -815,7 +793,6 @@ function mergeUnique(
           // Insertion index = "Default" order (Crossref-first → ≈ document reference order).
           order: byKey.size,
           inLibrary: !!lib,
-          remId: lib?.remId ?? '',
         });
       }
     }
@@ -837,6 +814,11 @@ const ENRICH_FALLBACK_MAX = 40; // cap the per-DOI Crossref / batched S2 fallbac
 const S2_BATCH = 100; // Semantic Scholar /paper/batch page size.
 const OPENALEX_CONCURRENCY = 3; // OpenAlex batches asked at once while filling in details.
 
+/** DOIs as the value of an OpenAlex `doi:` filter. One with a comma goes in double quotes: a bare comma begins
+ *  the next filter, and OpenAlex then refuses the whole request (HTTP 400; tried 2026-12-23). */
+const doiFilter = (dois: string[]): string =>
+  dois.map((d) => (d.includes(',') ? `%22${encodeDoiPath(d)}%22` : encodeDoiPath(d))).join('|');
+
 /** One OpenAlex request per 50 DOIs (`filter=doi:A|B|…`), three at a time → DOI → full metadata. */
 async function openAlexByDois(dois: string[], signal?: AbortSignal): Promise<Map<string, RawPaper>> {
   const out = new Map<string, RawPaper>();
@@ -846,9 +828,8 @@ async function openAlexByDois(dois: string[], signal?: AbortSignal): Promise<Map
     if (signal?.aborted) return; // stopped (the time limit, or forgetSources): ask nothing more
     try {
       const r = await oaFetch(
-        `https://api.openalex.org/works?filter=doi:${batch
-          .map(encodeDoiPath)
-          .join('|')}&select=id,doi,title,publication_year,authorships,cited_by_count,primary_location,abstract_inverted_index&per-page=${OPENALEX_RESOLVE_BATCH}`,
+        `https://api.openalex.org/works?filter=doi:${doiFilter(batch)}` +
+          `&select=id,doi,title,publication_year,authorships,cited_by_count,primary_location,abstract_inverted_index&per-page=${OPENALEX_RESOLVE_BATCH}`,
         { headers: { Accept: 'application/json' }, signal }
       );
       if (!r.ok) return;
@@ -1164,69 +1145,81 @@ export interface PaperMetrics {
   topPercent: 1 | 10 | null;
   /** OpenAlex is_retracted. */
   retracted: boolean;
-  /** How many of this paper's OpenAlex `related_works` are in the user's library (relatedness proxy). */
-  relatedInLibrary: number;
+  /** The OpenAlex ids of this paper's `related_works`: how many of them are in the library (fetchLibraryWids)
+   *  is a relatedness proxy, counted by the menu, whose library may arrive late or grow. */
+  related: string[];
 }
 
 const metricsCache = new Map<string, PaperMetrics>();
-const LIBRARY_WID_MAX_BATCHES = 12; // cap the library→OpenAlex-ID resolution (≤600 DOIs) for a huge KB.
-/** The library's OpenAlex work-IDs (resolved once/session from the DOI index) — for related_works ∩ lib —
- *  and whether every batch answered. */
-let libraryWidsPromise: Promise<{ wids: Set<string>; complete: boolean }> | null = null;
+
+/** The OpenAlex work id of each DOI in the library ('' = OpenAlex doesn't have it), kept on this device: a
+ *  library of 1,400 papers takes 28 requests, and every new frame of the menu would send them again (each
+ *  paper in Incremental Everything's queue gets a new one). Asked afresh after OPENALEX_IDS_KEEP_MS. */
+interface SavedOpenAlexIds {
+  at: number;
+  ids: Record<string, string>;
+}
+const OPENALEX_IDS_KEEP_MS = 30 * 24 * 3_600_000;
+
+/** The library's OpenAlex work ids. */
+export interface LibraryWids {
+  ids: Set<string>;
+  /** Whether OpenAlex has answered for every DOI: if not, a count made with `ids` may be too low. */
+  all: boolean;
+}
+/** The latest lookup: the next one waits for it, and finds its answers saved. */
+let widsRun: Promise<LibraryWids> | null = null;
 
 function oaId(url: string | undefined | null): string {
   return (url ?? '').split('/').pop() ?? ''; // "https://openalex.org/W123" → "W123"
 }
 
-/** Resolve the user's library DOIs → OpenAlex work-IDs (batched, capped, cached once/session). A build in
- *  which a batch failed, or that a key change overtook, is used once and built again next time: until the
- *  2026-11-25 review a refused key or a used-up budget left "↔ in your library" at 0 for the session. */
-function getLibraryWids(plugin: RNPlugin): Promise<{ wids: Set<string>; complete: boolean }> {
-  if (!libraryWidsPromise) {
-    const epoch = keyEpoch;
-    const p: Promise<{ wids: Set<string>; complete: boolean }> = Promise.resolve()
-      .then(async () => {
-        const wids = new Set<string>();
-        let complete = true;
-        const index = await getLibraryDoiIndex(plugin);
-        const dois = [...index.keys()];
-        const maxDois = LIBRARY_WID_MAX_BATCHES * OPENALEX_RESOLVE_BATCH;
-        if (dois.length > maxDois) {
-          console.info(
-            `Remzot: library has ${dois.length} DOIs; resolving only the first ${maxDois} for "related in your library"`
-          );
-        }
-        for (let i = 0; i < Math.min(dois.length, maxDois); i += OPENALEX_RESOLVE_BATCH) {
-          const batch = dois.slice(i, i + OPENALEX_RESOLVE_BATCH);
-          try {
-            const r = await oaFetch(
-              `https://api.openalex.org/works?filter=doi:${batch.map(encodeDoiPath).join('|')}&select=id&per-page=${OPENALEX_RESOLVE_BATCH}`,
-              { headers: { Accept: 'application/json' } }
-            );
-            if (!r.ok) {
-              complete = false;
-              continue;
-            }
-            const jr = (await r.json()) as { results?: { id?: string }[] };
-            for (const w of jr.results ?? []) {
-              const id = oaId(w.id);
-              if (id) wids.add(id);
-            }
-          } catch {
-            complete = false; // skip this batch
-          }
-        }
-        if (epoch !== keyEpoch) complete = false;
-        if (!complete && libraryWidsPromise === p) libraryWidsPromise = null;
-        return { wids, complete };
-      })
-      .catch(() => {
-        if (libraryWidsPromise === p) libraryWidsPromise = null; // don't cache a hard failure
-        return { wids: new Set<string>(), complete: false };
-      });
-    libraryWidsPromise = p;
+/** The library's OpenAlex work ids, for `related_works` ∩ library. A DOI whose request failed is asked again
+ *  next time. Never throws. */
+export function fetchLibraryWids(plugin: RNPlugin, dois: string[]): Promise<LibraryWids> {
+  const run = (widsRun ?? Promise.resolve())
+    .then(() => lookUpLibraryWids(plugin, dois))
+    .catch((): LibraryWids => ({ ids: new Set(), all: false }));
+  widsRun = run;
+  return run;
+}
+
+async function lookUpLibraryWids(plugin: RNPlugin, dois: string[]): Promise<LibraryWids> {
+  const saved = await plugin.storage.getLocal<SavedOpenAlexIds>(STORAGE.openAlexIds).catch(() => undefined);
+  const known: SavedOpenAlexIds = saved?.ids ? saved : { at: Date.now(), ids: {} };
+  // Too old: all of them are asked for again, and an old id counts until its new one is there.
+  const old = Date.now() - known.at >= OPENALEX_IDS_KEEP_MS;
+  const need = old ? dois : dois.filter((d) => known.ids[d] === undefined);
+  const batches: string[][] = [];
+  for (let i = 0; i < need.length; i += OPENALEX_RESOLVE_BATCH) batches.push(need.slice(i, i + OPENALEX_RESOLVE_BATCH));
+  let answered = false;
+  /** OpenAlex refuses the key, the budget is used up, or it can't be reached: it won't take the rest either. */
+  let stop = false;
+  await runCapped(batches, OPENALEX_CONCURRENCY, async (batch) => {
+    if (stop) return;
+    try {
+      const r = await oaFetch(
+        `https://api.openalex.org/works?filter=doi:${doiFilter(batch)}&select=id,doi&per-page=200`,
+        { headers: { Accept: 'application/json' } }
+      );
+      if ([401, 403, 429].includes(r.status)) stop = true;
+      if (!r.ok) return;
+      const works = ((await r.json()) as { results?: { id?: string; doi?: string | null }[] }).results ?? [];
+      for (const d of batch) known.ids[d] = '';
+      for (const w of works) if (known.ids[normalizeDoi(w.doi)] === '') known.ids[normalizeDoi(w.doi)] = oaId(w.id);
+      answered = true;
+    } catch {
+      stop = true;
+    }
+  });
+  if (answered) {
+    if (old && !stop) known.at = Date.now();
+    await plugin.storage.setLocal(STORAGE.openAlexIds, known).catch(() => undefined);
   }
-  return libraryWidsPromise;
+  return {
+    ids: new Set(dois.map((d) => known.ids[d]).filter(Boolean)),
+    all: dois.every((d) => known.ids[d] !== undefined),
+  };
 }
 
 interface OAMetricWork {
@@ -1237,14 +1230,14 @@ interface OAMetricWork {
   related_works?: string[];
 }
 
-/** Fetch importance metrics (influential cites + top-percentile + retracted + related-in-library) for the
- *  given DOIs: OpenAlex batch (percentile / retracted / related_works) + Semantic Scholar batch
- *  (influentialCitationCount) + the library W-ID set for the related_works intersection. Batched + cached
- *  per DOI; never throws (missing signals just read as 0/false/null). Result keyed by normalized DOI.
- *  A DOI whose batch failed — or whose library set is incomplete, or that a key change overtook — is
- *  returned but not cached, so the next visit asks again: until the 2026-11-25 review a refused key or a
- *  used-up budget cached zeros (and no "Retracted") for the session. */
-export async function fetchPaperMetrics(dois: string[], plugin: RNPlugin): Promise<Map<string, PaperMetrics>> {
+/** Fetch importance metrics (influential cites + top-percentile + retracted + related works) for the given
+ *  DOIs: OpenAlex batch (percentile / retracted / related_works) + Semantic Scholar batch
+ *  (influentialCitationCount). Batched + cached per DOI; never throws (missing signals just read as
+ *  0/false/null/none). Result keyed by normalized DOI.
+ *  A DOI whose batch failed — or that a key change overtook — is returned but not cached, so the next visit
+ *  asks again: until the 2026-11-25 review a refused key or a used-up budget cached zeros (and no
+ *  "Retracted") for the session. */
+export async function fetchPaperMetrics(dois: string[]): Promise<Map<string, PaperMetrics>> {
   const out = new Map<string, PaperMetrics>();
   const need: string[] = [];
   for (const raw of dois) {
@@ -1252,12 +1245,10 @@ export async function fetchPaperMetrics(dois: string[], plugin: RNPlugin): Promi
     if (!d) continue;
     const cached = metricsCache.get(d);
     if (cached) out.set(d, cached);
-    else if (!metricsCache.has(d) && !need.includes(d)) need.push(d);
+    else if (!need.includes(d)) need.push(d);
   }
   if (!need.length) return out;
   const epoch = keyEpoch;
-  const lib = await getLibraryWids(plugin).catch(() => ({ wids: new Set<string>(), complete: false }));
-  const libWids = lib.wids;
   /** DOIs whose OpenAlex or Semantic Scholar batch failed: returned, not cached. */
   const unsure = new Set<string>();
 
@@ -1267,9 +1258,8 @@ export async function fetchPaperMetrics(dois: string[], plugin: RNPlugin): Promi
     const batch = need.slice(i, i + OPENALEX_RESOLVE_BATCH);
     try {
       const r = await oaFetch(
-        `https://api.openalex.org/works?filter=doi:${batch
-          .map(encodeDoiPath)
-          .join('|')}&select=doi,cited_by_count,is_retracted,citation_normalized_percentile,related_works&per-page=${OPENALEX_RESOLVE_BATCH}`,
+        `https://api.openalex.org/works?filter=doi:${doiFilter(batch)}` +
+          `&select=doi,cited_by_count,is_retracted,citation_normalized_percentile,related_works&per-page=${OPENALEX_RESOLVE_BATCH}`,
         { headers: { Accept: 'application/json' } }
       );
       if (!r.ok) {
@@ -1309,25 +1299,23 @@ export async function fetchPaperMetrics(dois: string[], plugin: RNPlugin): Promi
     }
   }
 
-  const cacheable = lib.complete && epoch === keyEpoch;
   for (const d of need) {
     const w = oa.get(d);
     const pct = w?.citation_normalized_percentile;
-    const related = w?.related_works ?? [];
     const m: PaperMetrics = {
       citedByCount: typeof w?.cited_by_count === 'number' ? w.cited_by_count : 0,
       influential: inf.get(d) ?? 0,
       topPercent: pct?.is_in_top_1_percent ? 1 : pct?.is_in_top_10_percent ? 10 : null,
       retracted: !!w?.is_retracted,
-      relatedInLibrary: libWids.size ? related.reduce((n, u) => n + (libWids.has(oaId(u)) ? 1 : 0), 0) : 0,
+      related: (w?.related_works ?? []).map(oaId),
     };
-    if (cacheable && !unsure.has(d)) metricsCache.set(d, m);
+    if (epoch === keyEpoch && !unsure.has(d)) metricsCache.set(d, m);
     out.set(d, m);
   }
   return out;
 }
 
-/** The paper's own metrics, by DOI, from fetchFocusMetrics (without relatedInLibrary); null = neither
+/** The paper's own metrics, by DOI, from fetchFocusMetrics (without `related`); null = neither
  *  OpenAlex nor Semantic Scholar has the paper. */
 const focusMetricsCache = new Map<string, PaperMetrics | null>();
 /** A fetchFocusMetrics lookup under way, per DOI: two asks share it (A → B → A while A's is running). */
@@ -1346,7 +1334,7 @@ function timeLimit(ms: number): AbortSignal {
  * The paper's OWN metrics — ⚠ Retracted, influential, ★ top % — asked for on their own, so the menu's chips
  * for the paper don't wait for every row's batch (R-025: ~2 minutes on a widely cited paper, whose batch
  * covers ~1,100 DOIs). OpenAlex's single-work lookup (it costs nothing) and Semantic Scholar's single-paper
- * one, each limited to FOCUS_TIME_LIMIT_MS. `relatedInLibrary` stays 0 — it isn't shown for the paper itself
+ * one, each limited to FOCUS_TIME_LIMIT_MS. `related` stays empty — it isn't shown for the paper itself
  * — so these go in their own cache, never in metricsCache: a row elsewhere still gets its full metrics. A full
  * result already cached is used as it is. null when neither source has or gave the paper; never throws.
  */
@@ -1398,7 +1386,7 @@ async function lookupFocusMetrics(d: string): Promise<PaperMetrics | null> {
           influential: s2.data?.influentialCitationCount ?? 0,
           topPercent: pct?.is_in_top_1_percent ? 1 : pct?.is_in_top_10_percent ? 10 : null,
           retracted: !!oa.data?.is_retracted,
-          relatedInLibrary: 0,
+          related: [],
         }
       : null;
   // Kept when both answers were definite (a 404 included: asking again won't change it) and the key didn't
@@ -1447,7 +1435,7 @@ export async function fetchJournalMetrics(dois: string[]): Promise<Map<string, J
     const batch = missing.slice(i, i + JOURNAL_BATCH);
     try {
       const r = await oaFetch(
-        `https://api.openalex.org/works?filter=doi:${batch.map(encodeDoiPath).join('|')}` +
+        `https://api.openalex.org/works?filter=doi:${doiFilter(batch)}` +
           `&select=doi,primary_location&per-page=${JOURNAL_BATCH}`,
         { headers: { Accept: 'application/json' } }
       );
@@ -1758,17 +1746,16 @@ async function loadAllSources(
   const epoch = keyEpoch;
   const [{ refs, cites, related }, index] = await Promise.all([
     gatherSources(key, checks, { signal, timeoutMs: SOURCE_TIME_LIMIT_MS }),
-    getLibraryDoiIndex(plugin).catch(() => new Map<string, LibDoc>()),
+    readLibrary(plugin).then((l) => l.byDoi),
   ]);
   const references = mergeUnique(refs, index, key);
   const citations = mergeUnique(cites, index, key);
   const relatedWorks = mergeUnique(related, index, key);
 
   // Backfill rows missing a title/year/publication/author (Crossref reference entries are usually
-  // partial) by DOI — OpenAlex, then Crossref, then Semantic Scholar. Mutates in place BEFORE
-  // relatedFrom so the in-library "related" copies inherit the enriched metadata. Every library row,
-  // reference and related work, then at most DETAILS_MAX citing works (most cited first), and for
-  // ENRICH_TIME_LIMIT_MS at most.
+  // partial) by DOI — OpenAlex, then Crossref, then Semantic Scholar. Every library row, reference and
+  // related work, then at most DETAILS_MAX citing works (most cited first), and for ENRICH_TIME_LIMIT_MS
+  // at most.
   if (!signal.aborted) {
     const stop = new AbortController();
     const onAbort = (): void => stop.abort();
@@ -1789,7 +1776,6 @@ async function loadAllSources(
   const result: MultiSourceResult = {
     references,
     citations,
-    related: relatedFrom(references, citations),
     relatedWorks,
     citationsCut: citationsCut(checks, citations.length),
   };
@@ -1831,34 +1817,36 @@ export function forgetSources(doi: string): void {
 }
 
 /**
- * For "Remzot: Debug Citations Bar": asks every source about this DOI afresh — no cache, no library
- * lookup, no metadata backfill — and returns how each answered and how many works each of the bar's
- * lists would hold (In Library aside). `timeoutMs` stops a source that takes longer (OpenCitations
- * sends every citation at once: ~196,000 rows and 3.4 minutes for a very highly cited paper);
- * `onProgress` gets the checks as each source starts and ends. Never throws; null without a DOI.
+ * For "Remzot: Debug Citations Bar": asks every source about this DOI afresh — no cache, no metadata
+ * backfill — and returns how each answered and how many works each of the bar's lists would hold, those
+ * in `library` (pages by DOI) counted for In Library. `timeoutMs` stops a source that takes longer
+ * (OpenCitations sends every citation at once: ~196,000 rows and 3.4 minutes for a very highly cited
+ * paper); `onProgress` gets the checks as each source starts and ends. Never throws; null without a DOI.
  */
 export async function checkSources(
   doi: string,
+  library: Map<string, string>,
   opts?: GatherOptions
 ): Promise<{
   checks: SourceCheck[];
-  counts: { references: number; citations: number; related: number };
+  counts: { references: number; inLibrary: number; citations: number; related: number };
   citationsCut?: CitationsCut;
 } | null> {
   const key = normalizeDoi(doi);
   if (!key) return null;
   const checks: SourceCheck[] = [];
   const { refs, cites, related } = await gatherSources(key, checks, opts);
-  const noLibrary = new Map<string, LibDoc>();
-  const citations = mergeUnique(cites, noLibrary, key).length;
+  const [references, citations, relatedWorks] = [refs, cites, related].map((list) => mergeUnique(list, library, key));
+  const inLibrary = [...references, ...citations, ...relatedWorks].filter((p) => p.inLibrary).map((p) => p.doi);
   return {
     checks,
     counts: {
-      references: mergeUnique(refs, noLibrary, key).length,
-      citations,
-      related: mergeUnique(related, noLibrary, key).length,
+      references: references.length,
+      inLibrary: new Set(inLibrary).size,
+      citations: citations.length,
+      related: relatedWorks.length,
     },
-    citationsCut: citationsCut(checks, citations),
+    citationsCut: citationsCut(checks, citations.length),
   };
 }
 
@@ -1885,7 +1873,7 @@ export interface NumberedRefList {
 }
 
 /** One raw work as a RelatedPaper, without merging — a numbered list keeps every entry. */
-function toRelatedPaper(p: RawPaper, source: SourceName, order: number, index: Map<string, LibDoc>): RelatedPaper {
+function toRelatedPaper(p: RawPaper, source: SourceName, order: number, index: Map<string, string>): RelatedPaper {
   const doi = normalizeDoi(p.doi);
   const link = p.sourceUrl || (doi ? `https://doi.org/${doi}` : '');
   const lib = doi ? index.get(doi) : undefined;
@@ -1903,7 +1891,6 @@ function toRelatedPaper(p: RawPaper, source: SourceName, order: number, index: M
     abstract: p.abstract,
     order,
     inLibrary: !!lib,
-    remId: lib?.remId ?? '',
   };
 }
 
@@ -1916,7 +1903,7 @@ function toRelatedPaper(p: RawPaper, source: SourceName, order: number, index: M
  */
 export async function fetchNumberedReferences(
   doi: string,
-  index: Map<string, LibDoc> = new Map()
+  index: Map<string, string> = new Map()
 ): Promise<NumberedRefList> {
   const key = normalizeDoi(doi);
   if (!key) return { refs: [], numbered: false, source: 'none' };
@@ -1957,94 +1944,4 @@ export async function fetchNumberedReferences(
   const name = (p: RelatedPaper): string => p.title || p.fallbackTitle || p.doi;
   merged.sort((a, b) => name(a).localeCompare(name(b)));
   return { refs: merged.map((paper) => ({ n: 0, part: 0, label: '', paper })), numbered: false, source: 'other' };
-}
-
-/** The deduped in-library subset of (references ∪ citations) — a work can be BOTH a reference and a
- *  citation (mutual citation / errata), so dedup by DOI-or-title to avoid listing it twice. */
-function relatedFrom(references: RelatedPaper[], citations: RelatedPaper[]): RelatedPaper[] {
-  const seen = new Set<string>();
-  const out: RelatedPaper[] = [];
-  for (const p of [...references, ...citations]) {
-    const k = p.doi ? `doi:${p.doi}` : `title:${p.title.toLowerCase()}`;
-    if (p.inLibrary && !seen.has(k)) {
-      seen.add(k);
-      // Re-stamp a fresh sequential order: references and citations each restart `order` at 0, so
-      // without this the merged list has duplicate orders and "Default" sort would tie.
-      out.push({ ...p, order: out.length });
-    }
-  }
-  return out;
-}
-
-// ───────────────────────── Library DOI index ─────────────────────────
-
-/** Built once per session (lazy); a failed build is NOT cached (so it retries). */
-let libIndexPromise: Promise<Map<string, LibDoc>> | null = null;
-
-/** DOIs added THIS session, kept here too so they survive a null/rebuilt index (the rem may not
- *  have propagated into getChildrenRem yet); merged into every freshly built index. */
-const sessionAdded = new Map<string, LibDoc>();
-
-/** A DOI → synced-doc index for matching against the user's library. NOTE: in a partially-loaded KB
- *  (e.g. the web client) this only sees the locally-loaded item docs. */
-export function getLibraryDoiIndex(plugin: RNPlugin): Promise<Map<string, LibDoc>> {
-  if (!libIndexPromise) {
-    libIndexPromise = buildLibraryDoiIndex(plugin).catch((err) => {
-      libIndexPromise = null;
-      throw err;
-    });
-  }
-  return libIndexPromise;
-}
-
-/**
- * Reflect a just-added paper into the in-memory caches so it shows as in-library IMMEDIATELY this
- * session (no refetch): flips `inLibrary`/`remId` on any cached reference/citation with this DOI
- * (recomputing each result's `related` subset) and adds it to the library DOI index (so a later
- * navigation to another item sees it too). Called by the on-page menu after a successful Add.
- */
-export function registerAddedItem(doi: string | undefined, remId: string, name: string): void {
-  const key = normalizeDoi(doi);
-  if (!key || !remId) return;
-  // Record in BOTH the resolved index (if built) and the session side-map (so a later/rebuilt index
-  // still includes it even before RemNote propagates the new child rem).
-  sessionAdded.set(key, { remId, name });
-  libIndexPromise?.then((m) => m.set(key, { remId, name })).catch(() => {});
-  for (const { result } of cache.values()) {
-    let touched = false;
-    for (const list of [result.references, result.citations, result.relatedWorks]) {
-      for (const p of list) {
-        if (p.doi === key && !p.inLibrary) {
-          p.inLibrary = true;
-          p.remId = remId;
-          touched = true;
-        }
-      }
-    }
-    if (touched) result.related = relatedFrom(result.references, result.citations);
-  }
-}
-
-async function buildLibraryDoiIndex(plugin: RNPlugin): Promise<Map<string, LibDoc>> {
-  const map = new Map<string, LibDoc>();
-  const root = await plugin.rem.findByName([HIERARCHY.root], null);
-  if (!root) return map;
-  const items = await plugin.rem.findByName([HIERARCHY.items], root._id);
-  if (!items) return map;
-  const children = await items.getChildrenRem();
-  for (const child of children) {
-    try {
-      if (!(await child.hasPowerup(ZOTERO_ITEM_POWERUP))) continue;
-      const doi = normalizeDoi((await child.getPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.doi)) ?? '');
-      if (!doi) continue;
-      const name = (await safeRichTextToString(plugin, child.text)).trim();
-      if (!map.has(doi)) map.set(doi, { remId: child._id, name });
-    } catch {
-      // skip structural rems etc.
-    }
-  }
-  // Include items added this session that the child scan may not have picked up yet (rem not yet
-  // propagated), so a freshly built index doesn't briefly show them as not-in-library.
-  for (const [doi, doc] of sessionAdded) if (!map.has(doi)) map.set(doi, doc);
-  return map;
 }
