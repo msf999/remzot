@@ -45,6 +45,10 @@ export const extractNoteHash = (noteHtml: string): string | null => {
   return m ? m[1].toLowerCase() : null;
 };
 
+/** The page a note was written from: the rem its first line links to (`remnoteDeepLink`), '' when that isn't a link. */
+export const noteSourcePage = (noteHtml: string): string =>
+  /^\s*<p>\s*<a href="https:\/\/www\.remnote\.com\/w\/[^"/]+\/(?:[^"/]*-)?([^"/-]+)"/.exec(noteHtml || '')?.[1] ?? '';
+
 /**
  * FNV-1a over 2x32 bits -> 16 hex chars. Synchronous (crypto.subtle is async and needs a secure
  * context), dependency-free, and collision-safe enough to decide "did this note change".
@@ -303,6 +307,10 @@ export const richTextToPlain = async (
       case 'n':
         out.push(el.text ?? '');
         break;
+      case 'u':
+        // An old web link. Left out until 2026-12-25 (review F35), so the older format still leaves it out.
+        if (!opts.legacy) out.push(el.title || el.url || '');
+        break;
       default:
         break;
     }
@@ -312,33 +320,123 @@ export const richTextToPlain = async (
 };
 
 /**
- * A rem's plain-text NAME computed locally: strings plus the text of formatted-text, LaTeX and
- * annotation elements. Images and audio add nothing to a name, and references are left out —
- * resolving them would mean host calls of their own. Only the fallback of `safeRichTextToString`.
+ * A text computed locally: strings, the text of formatted-text, LaTeX and annotation elements, and an old
+ * web link's title. Images, audio and references add nothing.
  */
 const plainNameText = (rt: RichTextInterface): string =>
   (rt as any[])
     .map((el) =>
-      typeof el === 'string' ? el : el && (el.i === 'm' || el.i === 'x' || el.i === 'n') ? el.text ?? '' : ''
+      typeof el === 'string'
+        ? el
+        : el?.i === 'm' || el?.i === 'x' || el?.i === 'n'
+        ? el.text ?? ''
+        : el?.i === 'u'
+        ? el.title ?? el.url ?? ''
+        : ''
     )
     .join('');
 
 /**
- * `plugin.richText.toString`, except that a refusal falls back to `plainNameText` instead of
- * throwing. The host REJECTS some of RemNote's own image elements — an upload's leftover `percent`,
- * an image occlusion's `blocks` (CLAUDE.md Gotchas, R-032) — and every caller reads names in a loop,
- * so one such rem used to fail a whole note, library index or preview.
+ * Have RemNote load the rems a text points at, and the ones THEIR texts point at. Its `richText.toString`
+ * reads a reference from memory only: one to a rem not loaded this session adds nothing, which is how a star
+ * rating — an option whose text is a reference to its page — read as empty (R-075). RemNote's own
+ * `toStringAsync`, which plugins don't get, loads them first in the same way.
+ *
+ * Returns the rems it didn't hand over: each leaves a hole in the text ("Phase " for "Phase ‹A›"), except behind a
+ * reference marked as deleted, which has no text any more. Never throws.
+ */
+async function loadReferences(plugin: RNPlugin, rt: RichTextInterface): Promise<string[]> {
+  const refs = (t: RichTextInterface | undefined): any[] =>
+    ((Array.isArray(t) ? t : []) as any[]).filter((el) => el?.i === 'q' && el._id);
+  const asked = new Set<string>();
+  const there = new Map<string, AnyRem>();
+  try {
+    let ids = refs(rt).map((el) => el._id as string);
+    while (ids.length) {
+      ids.forEach((id) => asked.add(id));
+      const found = ((await plugin.rem.findMany([...new Set(ids)])) ?? []).filter((r) => r?._id);
+      found.forEach((r) => there.set(r._id, r));
+      ids = found.flatMap((r) => [...refs(r.text), ...refs(r.backText)]).map((el) => el._id as string).filter((id) => !asked.has(id));
+    }
+  } catch {
+    /* what was not loaded counts as missing below */
+  }
+  const seen = new Set<string>();
+  const missing: string[] = [];
+  const check = (t: RichTextInterface | undefined): void =>
+    refs(t).forEach((el) => {
+      if (seen.has(el._id)) return;
+      seen.add(el._id);
+      const rem = there.get(el._id);
+      if (rem) check(rem.text);
+      else if (deletedRefText(el) === undefined) missing.push(el._id);
+    });
+  check(rt);
+  return missing;
+}
+
+/** When these rems were last waited for (`aMomentLater`). */
+const waitedFor = new WeakMap<RNPlugin, Map<string, number>>();
+
+/**
+ * Now and then RemNote answers nothing for a rem that is there, and gives it a moment later. So wait that moment
+ * before asking for these again, and return true; or return false at once when each of them had its wait in the
+ * last ten seconds: a Status or tag that 1,600 papers share must not cost 1,600 waits.
+ */
+export async function aMomentLater(plugin: RNPlugin, ids: string[]): Promise<boolean> {
+  const known = waitedFor.get(plugin) ?? new Map<string, number>();
+  waitedFor.set(plugin, known);
+  if (ids.every((id) => Date.now() - (known.get(id) ?? 0) < 10_000)) return false;
+  await new Promise<void>((r) => setTimeout(r, 200));
+  ids.forEach((id) => known.set(id, Date.now()));
+  return true;
+}
+
+/**
+ * `plugin.richText.toString`, which REJECTS a whole text over one of RemNote's own elements — an image upload's
+ * leftover `percent`, an image occlusion's `blocks`, an old web link (CLAUDE.md Gotchas, R-032, R-075). The
+ * elements are then read one by one, and only the refused one goes through `plainNameText`.
+ */
+const hostText = async (plugin: RNPlugin, rt: RichTextInterface): Promise<string> => {
+  try {
+    return await plugin.richText.toString(rt);
+  } catch {
+    const parts = await Promise.all(
+      rt.map(async (el) => {
+        if (typeof el === 'string') return el;
+        try {
+          return await plugin.richText.toString([el]);
+        } catch {
+          return plainNameText([el]);
+        }
+      })
+    );
+    return parts.join('');
+  }
+};
+
+/**
+ * A text to SHOW, with the rems it points at loaded first; what can't be read is left out of it. Never throws:
+ * every caller reads names in a loop, and one odd rem used to fail a whole note, library index or preview.
  */
 export const safeRichTextToString = async (
   plugin: RNPlugin,
   rt: RichTextInterface | undefined
 ): Promise<string> => {
   if (!rt || !Array.isArray(rt)) return '';
-  try {
-    return await plugin.richText.toString(rt);
-  } catch {
-    return plainNameText(rt);
-  }
+  await loadReferences(plugin, rt);
+  return hostText(plugin, rt);
+};
+
+/**
+ * A text to DECIDE or WRITE by: the same, but null when part of it can't be read, also not a moment later
+ * (review F2: "Phase" for "Phase A" went into 300 notes and was cached for the run). Never throws.
+ */
+export const wholeRichText = async (plugin: RNPlugin, rt: RichTextInterface | undefined): Promise<string | null> => {
+  if (!rt || !Array.isArray(rt)) return '';
+  let missing = await loadReferences(plugin, rt);
+  if (missing.length && (await aMomentLater(plugin, missing))) missing = await loadReferences(plugin, rt);
+  return missing.length ? null : hostText(plugin, rt);
 };
 
 /**
@@ -406,7 +504,16 @@ export const richTextToHtml = async (
       out.push(`<img src="${escapeHtml(src)}" alt="${escapeHtml(el.title ?? '')}">`);
       continue;
     }
-    if (el.i !== 'm') continue;
+    if (el.i === 'u') {
+      const label = escapeHtml(el.title || el.url || '');
+      out.push(el.url ? `<a href="${escapeHtml(el.url)}">${label}</a>` : label);
+      continue;
+    }
+    if (el.i === 'a') {
+      out.push('[audio]');
+      continue;
+    }
+    if (el.i !== 'm' && el.i !== 'n') continue;
     let piece = escapeHtml(el.text ?? '');
     if (el[FMT.INLINE_CODE] || el[FMT.CODE]) piece = `<code>${piece}</code>`;
     if (el[FMT.BOLD]) piece = `<strong>${piece}</strong>`;
@@ -458,7 +565,12 @@ export interface NoteLine {
    * Zotero; collected only so the hash notes had before these were skipped can be reproduced.
    */
   hidden?: boolean;
+  /** The line belongs to a page inside this page (rich pass only). Its text is hashed, but it isn't written. */
+  nested?: boolean;
 }
+
+/** An empty bullet. It is written when something lies under it, so that this keeps its place, but never hashed. */
+export const isBlankLine = (l: NoteLine): boolean => !l.text && l.kind === 'bullet';
 
 export interface NoteSource {
   /** Citekey / doc name -- the note's first line, and therefore its Zotero title. */
@@ -529,7 +641,10 @@ export const isPropertyRem = async (rem: AnyRem): Promise<boolean> => {
  * 316 rewrites of mo's main account's first 0.6.2 preview, 2026-12-01; R-062). Anything a rem lists
  * that no read returned goes to `opts.missing`. A top-level row holding nothing but a reference to a
  * deleted rem — a deleted property's row — is left out, as notes before 0.6.3 had it; what lies under
- * it is kept.
+ * it is kept. An empty bullet comes back when it has something under it.
+ *
+ * Both passes give the same texts in the same order, so a caller can tell that one of them missed a line
+ * (review F11). That is why the rich pass, too, reads the pages inside a page, as `nested` lines.
  */
 export const collectBody = async (
   plugin: RNPlugin,
@@ -660,7 +775,7 @@ export const collectBody = async (
     return chips.join(' ');
   };
 
-  const walk = async (rem: AnyRem, depth: number, underHidden: boolean, isRoot: boolean): Promise<void> => {
+  const walk = async (rem: AnyRem, depth: number, underHidden: boolean, isRoot: boolean, nested: boolean): Promise<void> => {
     if (!rem?._id || seen.has(rem._id)) return;
     seen.add(rem._id);
 
@@ -695,7 +810,7 @@ export const collectBody = async (
       ? ''
       : (await richTextToPlain(rem.text, resolve, { alias: opts.alias, gone: opts.gone })).trim();
     if (!orphanRow && soleRef && deletedTarget(soleRef, opts.gone) !== undefined) orphanRow = true;
-    let html = orphanRow ? '' : (await richTextToHtml(rem.text, resolve, htmlOpts)).trim();
+    let html = orphanRow || nested ? '' : (await richTextToHtml(rem.text, resolve, htmlOpts)).trim();
     // A flashcard shows its back after an arrow; a concept's front in bold, a descriptor's in italic.
     const backRt =
       !orphanRow && rem.type !== RemType.PORTAL && Array.isArray(rem.backText) && rem.backText.length
@@ -703,7 +818,7 @@ export const collectBody = async (
         : undefined;
     const back = backRt ? (await richTextToPlain(backRt, resolve, { alias: opts.alias, gone: opts.gone })).trim() : '';
     const text = orphanRow ? '' : back ? `${front} ${ARROW.forward} ${back}`.trim() : front;
-    if (back) {
+    if (back && !nested) {
       if (rem.type === RemType.CONCEPT) html = `<strong>${html}</strong>`;
       else if (rem.type === RemType.DESCRIPTOR) html = `<em>${html}</em>`;
       const dir = rich ? await swallow(Promise.resolve(rem.getPracticeDirection?.()), undefined as any) : undefined;
@@ -726,7 +841,7 @@ export const collectBody = async (
 
     if (rem.type === RemType.PORTAL) {
       kind = 'portal';
-    } else if (rich && !hidden && !orphanRow) {
+    } else if (rich && !hidden && !orphanRow && !nested) {
       if (await swallow(Promise.resolve(rem.isTodo?.()), false)) {
         const st = await swallow(Promise.resolve(rem.getTodoStatus?.()), undefined as any);
         kind = st === 'Finished' ? 'todo-done' : 'todo-open';
@@ -741,21 +856,21 @@ export const collectBody = async (
       }
     }
 
-    if (text || legacyText || kind !== 'bullet')
-      lines.push({ depth, text, legacyText, html, kind, headingLevel, url, ...(hidden ? { hidden: true } : {}) });
+    const kids = await childrenOf(rem, hidden);
+    if (text || legacyText || kind !== 'bullet' || kids.length)
+      lines.push({ depth, text, legacyText, html, kind, headingLevel, url, ...(hidden ? { hidden } : {}), ...(nested ? { nested } : {}) });
 
-    // A sub-document's own contents live in its own note; don't inline them.
-    if (kind === 'document') return;
     // A heading RESETS indentation: its children restart at depth 0 rather than nesting under
     // it. That is the mirror's behaviour (remnote_convert.py sets child_depth = 0 for headings),
     // and matching it keeps our hash stable against the reference format.
     const childDepth = kind === 'heading' ? 0 : depth + 1;
-    for (const kid of await childrenOf(rem, hidden)) await walk(kid, childDepth, hidden, false);
+    // The lines of a page inside this one are read but not written (`nested`).
+    for (const kid of kids) await walk(kid, childDepth, hidden, false, nested || kind === 'document');
   };
 
   // The top-level rems as getDescendants() returned them where it did: read after the whole subtree
   // was, their own `children` lists are the fullest.
-  for (const r of roots) await walk(byId.get(r?._id) ?? r, 0, false, true);
+  for (const r of roots) await walk(byId.get(r?._id) ?? r, 0, false, true, false);
   return lines;
 };
 
@@ -774,6 +889,7 @@ export const renderMarkdown = (src: NoteSource, forHash = false): string => {
   const linkTitle = !forHash && src.docUrl;
   const out: string[] = [linkTitle ? `[${src.title}](${src.docUrl})` : src.title, ''];
   for (const l of src.lines) {
+    if (isBlankLine(l)) continue;
     const pad = '  '.repeat(l.depth);
     if (l.kind === 'heading') out.push(`${'#'.repeat(l.headingLevel ?? 1)} ${l.text}`);
     else if (l.kind === 'todo-done') out.push(`${pad}- [x] ${l.text}`);
@@ -894,12 +1010,13 @@ export const buildNote = (src: NoteSource, hashOverride?: string): BuiltNote => 
   // Hash the URL-free canonical rendering, never `markdown` itself.
   const hash = hashOverride ?? hashNoteSource(renderMarkdown(src, true));
   const html = renderHtml(src, hash);
+  const lineCount = src.lines.filter((l) => !isBlankLine(l)).length;
   return {
     markdown,
     hash,
     html,
-    empty: src.lines.length === 0,
+    empty: lineCount === 0,
     tooLong: html.length > ZOTERO_NOTE_MAX_CHARS,
-    lineCount: src.lines.length,
+    lineCount,
   };
 };

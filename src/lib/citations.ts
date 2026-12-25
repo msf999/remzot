@@ -64,6 +64,7 @@ export function findCitationGroups(text: string): CitationGroup[] {
 
     let doubt: string | undefined;
     if (leadingZero) doubt = 'it has a leading zero, like a crystal direction';
+    else if (numbers.includes(0)) doubt = 'no reference has the number 0';
     else if (DIRECTION_AFTER.test(text.slice(end, end + 30))) doubt = 'a word like "direction" follows it';
     out.push({ start, end, raw: m[0], numbers, ...(doubt ? { doubt } : {}) });
   }
@@ -99,52 +100,110 @@ export interface RefNumber {
   part: number;
 }
 
+/** The share of a list's keys that must agree before their numbers are believed. */
+const MOST = 0.8;
+
+/** The digit groups of a key, each with the text before it. */
+const digitGroups = (key: string): { before: string; digits: string }[] =>
+  [...key.matchAll(/\d+/g)].map((m) => ({ before: key.slice(0, m.index), digits: m[0] }));
+
+/** The value most of `values` share, and how many do. */
+function mostCommon<T>(values: T[]): { value: T; count: number } {
+  const counts = new Map<T, number>();
+  for (const v of values) counts.set(v, (counts.get(v) ?? 0) + 1);
+  const [value, count] = [...counts].reduce((a, b) => (b[1] > a[1] ? b : a));
+  return { value, count };
+}
+
+/** How many of `values` stand in ascending order (equal ones too) once the others are left out. */
+function ascending(values: number[]): number {
+  const tails: number[] = []; // the smallest last value of an ascending run of each length
+  for (const v of values) {
+    const at = tails.findIndex((t) => t > v);
+    tails[at < 0 ? tails.length : at] = v;
+  }
+  return tails.length;
+}
+
+/** Each value's place in the sorted list of distinct values, from 1; null when they don't follow each other in
+ *  steps of one size. */
+function places(values: number[]): number[] | null {
+  const sorted = [...new Set(values)].sort((a, b) => a - b);
+  const step = sorted[1] - sorted[0];
+  if (sorted.some((v, i) => i && v - sorted[i - 1] !== step)) return null;
+  return values.map((v) => sorted.indexOf(v) + 1);
+}
+
 /**
- * The citation number of each reference, worked out from the `key`s Crossref deposits carry.
- * Publishers write them differently — `ref12`, `…_CR12`, `…_c12` (the last digit group),
- * `PhysRevB…Cc12R1` (APS: R2 is a second work under [12]), `ref12/cit14` (ACS), `(cit12)/*[position()=1]`
- * (RSC), `e_1_2_11_13_1` (Wiley, numbered from 2) and `…_bib0060` (Elsevier, in steps of 5) — so this
- * takes the FIRST digit group that differs between references as the number and the next one as the
- * part, then reads the numbers as written when they start at 1, divided by the step when they count
- * in steps, and by rank otherwise. Checked against fifteen papers from ten publishers on 2026-11-05.
+ * The citation number of each reference, worked out from the `key`s Crossref deposits carry. Publishers write
+ * them differently, so this goes by the forms it knows, and by nothing when a list has another (review F26):
+ *   - A number after the same text in (nearly) every key: `ref12`, `…_CR12`, `…_bib12`, `CIT0012`,
+ *     `PhysRevB…Cc12R1` (APS: R2 is a second work under [12]), `ref12/cit14` (ACS), `(cit12)/*[position()=1]` (RSC).
+ *     It is taken as written — also when the list has gaps or doesn't begin at 1: works without a deposit are
+ *     missing from it. One digit group further is the work's `part`.
+ *   - Counted from 0 (`ref0`): one more than written. `e_1_2_11_13_1` (Wiley and others), whose 2 is the first
+ *     reference: one less.
+ *   - `…_bib0060`, `…_b0060` (Elsevier): ids, not numbers — in steps of 5, 10 or 1, with gaps where a reference was
+ *     taken out and odd ones where one was put in. The number is the reference's place in the list; works under one
+ *     number share an id (`sbref0195a`). In lists with `…_h0060` it isn't: those are works under some number, which
+ *     the key doesn't tell, and they take a place in the list each.
+ *   - `427720`, `427721` … (journal software): ids too, in the paper's order.
+ * Checked on 2026-12-25 on 800 random papers and against the numbers ten open ones print.
  *
- * Returns null when the keys can't number the list (author-year keys, keys with no digits).
+ * Returns null when the keys can't number the list (author-year keys, keys with no digits). A key that doesn't look
+ * like the others ("supp1" among "ref1", "ref2") gets number 0.
  */
 export function numberReferences(keys: (string | null | undefined)[]): RefNumber[] | null {
-  if (!keys.length) return null;
-  const groups = keys.map((k) => ((k ?? '').match(/\d+/g) ?? []).map(Number));
-  if (groups.some((g) => !g.length)) return null;
+  const clean = keys.map((k) => (k ?? '').replace(/^#cr-split#-/, ''));
+  const groups = clean.map(digitGroups);
+  if (!groups.some((g) => g.length)) return null;
   if (keys.length === 1) return [{ n: 1, part: 0 }];
+  const enough = MOST * keys.length;
 
-  const width = Math.max(...groups.map((g) => g.length));
-  const varying: number[] = [];
-  for (let pos = 0; pos < width; pos++) {
-    const values = new Set(groups.filter((g) => g.length > pos).map((g) => g[pos]));
-    if (values.size > 1) varying.push(pos);
+  // Elsevier's ids.
+  const ids = clean.map((k) => /(?:^|_)(h|b[a-z]{0,2}|sbref)(\d{4})([a-z]?)(?:\.(\d+))?$/i.exec(k));
+  if (ids.filter(Boolean).length >= enough) {
+    const under = (m: RegExpExecArray | null): boolean => m?.[1].toLowerCase() === 'h';
+    const values = ids.map((m) => (m ? Number(m[2]) : NaN));
+    let numbers: number[] | null;
+    if (ids.some(under)) {
+      numbers = ids.map((m, i) => (m && !under(m) && values[i] % 5 === 0 ? values[i] / 5 : 0));
+      if (!numbers.some(Boolean)) return null;
+    } else if (ascending(values.filter((v) => !Number.isNaN(v))) >= enough) {
+      const seen = new Map<string, number>();
+      numbers = ids.map((m, i) => {
+        const id = m ? m[2] : clean[i];
+        if (!seen.has(id)) seen.set(id, seen.size + 1);
+        return seen.get(id) as number;
+      });
+    } else numbers = places(values);
+    return numbers && numbers.map((n, i) => ({ n, part: Number(ids[i]?.[4] ?? 0) || (ids[i]?.[3] ? parseInt(ids[i]?.[3] as string, 36) - 9 : 0) }));
   }
-  if (!varying.length) return null;
-  const [numberPos, partPos] = varying;
-  if (groups.some((g) => g.length <= numberPos)) return null;
 
-  const raw = groups.map((g) => ({
-    n: g[numberPos],
-    part: partPos !== undefined && g.length > partPos ? g[partPos] : 0,
-  }));
-  const values = [...new Set(raw.map((r) => r.n))].sort((a, b) => a - b);
-  const gcd = values.reduce((a, b) => {
-    let x = a;
-    let y = b;
-    while (y) [x, y] = [y, x % y];
-    return x;
-  });
-  let toNumber: (n: number) => number;
-  if (values[0] === 1) toNumber = (n) => n;
-  else if (gcd > 1 && values[0] === gcd) toNumber = (n) => n / gcd;
-  else {
-    const rank = new Map(values.map((v, i) => [v, i + 1]));
-    toNumber = (n) => rank.get(n) as number;
+  // The first digit group that differs from key to key after the same text.
+  for (let pos = 0; groups.some((g) => g.length > pos); pos++) {
+    const { value: before, count } = mostCommon(groups.map((g) => g[pos]?.before));
+    const alike = groups.map((g) => (before !== undefined && g[pos]?.before === before ? g : null));
+    const numbers = alike.flatMap((g) => (g ? [Number(g[pos].digits)] : []));
+    if (count < enough) return null;
+    if (mostCommon(numbers).count >= enough) continue;
+
+    const first = Math.min(...numbers);
+    let toNumber: ((n: number) => number) | null = (n) => n;
+    if (first === 0) toNumber = (n) => n + 1;
+    else if (first > 1 && /^e_1_(?:\d+_)+$/.test(before as string)) toNumber = (n) => n - 1;
+    else if (first > (before ? 100 : 1)) {
+      // Ids of the journal's software — unless they may be years.
+      const ranks = first > 100 && !numbers.every((n) => n > 1700 && n < 2100) ? places(numbers) : null;
+      toNumber = ranks && ((n) => ranks[numbers.indexOf(n)]);
+    }
+    if (!toNumber) return null;
+    const number = toNumber;
+    let part = pos + 1;
+    while (groups.some((g) => g.length > part) && new Set(alike.flatMap((g) => g?.[part]?.digits ?? [])).size < 2) part++;
+    return alike.map((g) => (g ? { n: number(Number(g[pos].digits)), part: Number(g[part]?.digits ?? 0) } : { n: 0, part: 0 }));
   }
-  return raw.map((r) => ({ n: toNumber(r.n), part: r.part }));
+  return null;
 }
 
 /** A citation group's place in a rem's rich text. */

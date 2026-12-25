@@ -39,7 +39,7 @@ import {
   type SourceName,
   sourceOutcome,
 } from './semantic';
-import { fetchItemByKey, parseDoiFromExtra } from './zoteroApi';
+import { fetchItemByKey, itemDoi } from './zoteroApi';
 
 export const DEBUG_COMMAND = 'Remzot: Debug Citations Bar';
 
@@ -339,7 +339,7 @@ export async function readDoi(plugin: RNPlugin, docId: string, key: string): Pro
       if (!item) {
         d.zotero = 'not-in-zotero';
       } else {
-        d.zoteroDoi = (item.data?.DOI || parseDoiFromExtra(item.data?.extra) || '').trim();
+        d.zoteroDoi = itemDoi(item.data);
         d.zotero = normalizeDoi(d.zoteroDoi) ? 'found' : 'none';
       }
     } catch (e) {
@@ -527,6 +527,13 @@ export function verdictFor(s: CheckState, menu: MenuState | null | undefined, no
   if (!d) return verdict('info', 'Checking…');
   const doiNow = normalizeDoi(d.asMenu) || normalizeDoi(d.storedDoi);
   const doiShown = d.asMenu || d.storedDoi;
+  const goneFromZotero = (effect: string): Verdict =>
+    verdict(
+      'warn',
+      "This item isn't in Zotero any more: deleted, or in its trash.",
+      effect,
+      "To keep it, restore it from Zotero's trash. If not, the next Remzot: Open Zotero Sync lists this page under Will delete."
+    );
 
   if (!menu.doi) {
     if (doiNow) {
@@ -564,14 +571,7 @@ export function verdictFor(s: CheckState, menu: MenuState | null | undefined, no
         "Press Sync in the item's menu, or run a sync, to fill it in."
       );
     }
-    if (d.zotero === 'not-in-zotero') {
-      return verdict(
-        'warn',
-        "This item isn't in Zotero any more: deleted, or in its trash.",
-        'So there is no DOI to read, and the citations bar stays hidden.',
-        "To keep it, restore it from Zotero's trash. If not, the next Remzot: Open Zotero Sync lists this page under Will delete."
-      );
-    }
+    if (d.zotero === 'not-in-zotero') return goneFromZotero('So there is no DOI to read, and the citations bar stays hidden.');
     if (d.zotero === 'error' || d.zotero === 'no-key') {
       return verdict(
         'info',
@@ -607,6 +607,24 @@ export function verdictFor(s: CheckState, menu: MenuState | null | undefined, no
   }
   if (normalizeDoi(menu.doi) !== doiNow) {
     return verdict('warn', 'The menu shows an older DOI.', `The menu read ${menu.doi}; the page now gives ${doiShown}.`, 'Press Refresh.', true);
+  }
+  // The menu goes by the page, and the page by its last sync: whatever Zotero changed since comes first (review F34).
+  if (d.zotero === 'not-in-zotero') return goneFromZotero(`The citations bar goes by the DOI on this page, ${doiShown}.`);
+  if (d.zotero === 'found' && normalizeDoi(d.zoteroDoi) !== doiNow) {
+    return verdict(
+      'warn',
+      'Zotero has another DOI for this item.',
+      `The page, and so the citations bar, goes by ${doiShown}; Zotero has ${d.zoteroDoi}.`,
+      "Press Sync in the item's menu: it takes Zotero's."
+    );
+  }
+  if (d.zotero === 'none') {
+    return verdict(
+      'warn',
+      'This page has a DOI, but Zotero has none for the item.',
+      `The citations bar goes by the page's: ${doiShown}.`,
+      "If it is right, add it in Zotero. If not, press Sync in the item's menu: it takes it off the page."
+    );
   }
 
   const src = s.sources;
@@ -645,15 +663,16 @@ export function verdictFor(s: CheckState, menu: MenuState | null | undefined, no
   // OpenCitations running out of time is what cuts a widely cited paper's Citations list short. It is
   // not a failure to fix — the menu says why the list is cut — unless it answers in time now (below).
   const failedToFix = cut?.ocTimedOut ? failedThen.filter((f) => !f.startsWith('OpenCitations citations:')) : failedThen;
+  const unasked = d.zotero === 'error' ? ` Zotero couldn't be asked whether it still has this DOI (${d.zoteroError}).` : '';
   const fine = (): Verdict =>
     cut
       ? verdict(
           'ok',
           'The citations bar looks fine; its Citations list is cut short.',
-          `${cut.note} The menu shows ${countsText(c, menu.library, cut)}.`,
+          `${cut.note} The menu shows ${countsText(c, menu.library, cut)}.${unasked}`,
           'Nothing to fix. For every work that cites the paper, open it on OpenAlex — its link in the menu.'
         )
-      : verdict('ok', 'The citations bar looks fine.', `The menu shows ${countsText(c, menu.library)}.`);
+      : verdict('ok', 'The citations bar looks fine.', `The menu shows ${countsText(c, menu.library)}.${unasked}`);
   if (!src) return verdict('info', 'Checking…');
   if (!src.counts) {
     if (menuTotal > 0 && !failedToFix.length) return fine();

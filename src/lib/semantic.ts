@@ -25,7 +25,7 @@
 import type { RNPlugin } from '@remnote/plugin-sdk';
 import { numberReferences } from './citations';
 import { STORAGE } from './consts';
-import { normalizeDoi, readLibrary } from './library';
+import { doiUrl, normalizeDoi, readLibrary } from './library';
 
 /** Short source labels shown per item, e.g. "(Semantic, Crossref)". */
 export type SourceName = 'Semantic' | 'Crossref' | 'OpenAlex' | 'OpenCitations';
@@ -176,19 +176,29 @@ function decodeEntities(s: string): string {
     if (body[0] === '#') {
       const code =
         body[1] === 'x' || body[1] === 'X' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : m;
+      // Past Unicode's end it would throw, and half a surrogate pair breaks every link made with the title.
+      return code <= 0x10ffff && !(code >= 0xd800 && code < 0xe000) ? String.fromCodePoint(code) : m;
     }
     return HTML_NAMED_ENTITIES[body.toLowerCase()] ?? m;
   });
 }
 
+/** What titles are marked up with, besides the names with a colon (`mml:math`, `jats:italic`). */
+const MARKUP = new Set('i b u em strong sub sup inf scp sc tt font span br p a italic bold underline math'.split(' '));
+
 /** Strip inline HTML/MathML markup + decode entities from a title. Crossref `article-title` (and some
  *  OpenAlex/S2 titles) embed `<sub>`/`<sup>`/`<i>`/`<mml:*>` tags + entities that would otherwise render
  *  as literal text (e.g. "BiFeO `<sub>3</sub>` Thin Films"). Tags are removed keeping their inner text
- *  (so `<sub>3</sub>` → `3`); the whitespace the pretty-printed XML left behind is collapsed. */
+ *  (so `<sub>3</sub>` → `3`); the whitespace the pretty-printed XML left behind is collapsed. Only what is markup
+ *  goes — a known name, or one the title closes again: "x < 0.5 and T > 300 K" stays as it is (review F40). */
 function sanitizeTitle(s: string): string {
   if (!s) return s;
-  return decodeEntities(s.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+  const closed = new Set([...s.matchAll(/<\/([a-z][\w:-]*)\s*>/gi)].map((m) => m[1].toLowerCase()));
+  const bare = s.replace(/<\/?([a-z][\w:-]*)(?:\s+[\w:-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s<>"']+))*\s*\/?>/gi, (tag, name: string) => {
+    const n = name.toLowerCase();
+    return MARKUP.has(n) || n.includes(':') || closed.has(n) ? '' : tag;
+  });
+  return decodeEntities(bare).replace(/\s+/g, ' ').trim();
 }
 
 // ───────────────────────── How a source's requests went ─────────────────────────
@@ -455,6 +465,9 @@ interface CrossrefRef {
   author?: string;
 }
 
+/** Whether a reference says which work it is. Some of Crossref's lists hold journal names and years only. */
+const namesWork = (p: RawPaper): boolean => !!(p.doi || p.title || p.fallbackTitle);
+
 /** A work's raw Crossref reference array, in Crossref's own (often scrambled) order; [] on failure. */
 async function crossrefRawRefs(doi: string, t?: Tracker): Promise<CrossrefRef[]> {
   try {
@@ -486,9 +499,9 @@ const crossrefToRaw = (r: CrossrefRef): RawPaper => ({
 /**
  * Crossref's reference array with each entry's citation number, sorted into the paper's own order.
  * Crossref returns the array in an arbitrary (often scrambled) order; the in-document number lives in
- * each entry's deposit `key`, which publishers write differently — `numberReferences` reads them all
- * (2026-11-05; it replaced a last-digit-group rule that left APS, RSC, ACS and Wiley lists unsorted).
- * `numbered` is false when the keys carry no numbering (author-year keys): Crossref's order is kept.
+ * each entry's deposit `key`, which publishers write differently — `numberReferences` knows the usual ones.
+ * `numbered` is false when the keys carry no numbering (author-year keys): Crossref's order is kept. An entry whose
+ * own key has none (n = 0) comes last.
  */
 async function crossrefNumberedRefs(
   doi: string,
@@ -497,7 +510,7 @@ async function crossrefNumberedRefs(
   const raw = await crossrefRawRefs(doi, t);
   const numbers = numberReferences(raw.map((r) => r.key));
   const entries = raw.map((ref, i) => ({ ref, n: numbers?.[i].n ?? 0, part: numbers?.[i].part ?? 0, i }));
-  if (numbers) entries.sort((a, b) => a.n - b.n || a.part - b.part || a.i - b.i);
+  if (numbers) entries.sort((a, b) => Number(!a.n) - Number(!b.n) || a.n - b.n || a.part - b.part || a.i - b.i);
   return { entries, numbered: !!numbers };
 }
 
@@ -762,7 +775,7 @@ function mergeUnique(
       if (!key) continue; // no DOI and no title → nothing to dedup/show
       // This source's clickable landing page for the work: its own page if it has one, else the
       // universal doi.org fallback (so Crossref/OpenCitations links still go to the paper).
-      const link = p.sourceUrl || (doi ? `https://doi.org/${doi}` : '');
+      const link = p.sourceUrl || (doi ? doiUrl(doi) : '');
       const existing = byKey.get(key);
       if (existing) {
         if (!existing.sources.includes(source)) existing.sources.push(source);
@@ -1110,6 +1123,7 @@ export async function fetchSciteTallies(dois: string[]): Promise<Map<string, Sci
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify(batch),
+        signal: timeLimit(SOURCE_TIME_LIMIT_MS),
       });
       if (!res.ok) {
         if ((sciteFails += 1) >= SCITE_MAX_FAILS) sciteDisabled = true;
@@ -1151,6 +1165,10 @@ export interface PaperMetrics {
 }
 
 const metricsCache = new Map<string, PaperMetrics>();
+/** What OpenAlex has said in this frame, by DOI, whatever a later answer leaves out (review F31): works it called
+ *  retracted, and works its answer for many did not mention — of those, nothing is known. */
+const knownRetracted = new Set<string>();
+const leftOut = new Set<string>();
 
 /** The OpenAlex work id of each DOI in the library ('' = OpenAlex doesn't have it), kept on this device: a
  *  library of 1,400 papers takes 28 requests, and every new frame of the menu would send them again (each
@@ -1200,7 +1218,7 @@ async function lookUpLibraryWids(plugin: RNPlugin, dois: string[]): Promise<Libr
     try {
       const r = await oaFetch(
         `https://api.openalex.org/works?filter=doi:${doiFilter(batch)}&select=id,doi&per-page=200`,
-        { headers: { Accept: 'application/json' } }
+        { headers: { Accept: 'application/json' }, signal: timeLimit(SOURCE_TIME_LIMIT_MS) }
       );
       if ([401, 403, 429].includes(r.status)) stop = true;
       if (!r.ok) return;
@@ -1260,7 +1278,7 @@ export async function fetchPaperMetrics(dois: string[]): Promise<Map<string, Pap
       const r = await oaFetch(
         `https://api.openalex.org/works?filter=doi:${doiFilter(batch)}` +
           `&select=doi,cited_by_count,is_retracted,citation_normalized_percentile,related_works&per-page=${OPENALEX_RESOLVE_BATCH}`,
-        { headers: { Accept: 'application/json' } }
+        { headers: { Accept: 'application/json' }, signal: timeLimit(SOURCE_TIME_LIMIT_MS) }
       );
       if (!r.ok) {
         for (const d of batch) unsure.add(d);
@@ -1270,7 +1288,9 @@ export async function fetchPaperMetrics(dois: string[]): Promise<Map<string, Pap
       for (const w of jr.results ?? []) {
         const d = normalizeDoi(w.doi);
         if (d) oa.set(d, w);
+        if (d && w.is_retracted) knownRetracted.add(d);
       }
+      for (const d of batch) if (!oa.has(d)) leftOut.add(d);
     } catch {
       for (const d of batch) unsure.add(d); // skip this batch
     }
@@ -1285,6 +1305,7 @@ export async function fetchPaperMetrics(dois: string[]): Promise<Map<string, Pap
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: batch.map((d) => `DOI:${d}`) }),
+        signal: timeLimit(SOURCE_TIME_LIMIT_MS),
       });
       if (!res.ok) {
         for (const d of batch) unsure.add(d);
@@ -1306,7 +1327,7 @@ export async function fetchPaperMetrics(dois: string[]): Promise<Map<string, Pap
       citedByCount: typeof w?.cited_by_count === 'number' ? w.cited_by_count : 0,
       influential: inf.get(d) ?? 0,
       topPercent: pct?.is_in_top_1_percent ? 1 : pct?.is_in_top_10_percent ? 10 : null,
-      retracted: !!w?.is_retracted,
+      retracted: knownRetracted.has(d),
       related: (w?.related_works ?? []).map(oaId),
     };
     if (epoch === keyEpoch && !unsure.has(d)) metricsCache.set(d, m);
@@ -1336,13 +1357,14 @@ function timeLimit(ms: number): AbortSignal {
  * covers ~1,100 DOIs). OpenAlex's single-work lookup (it costs nothing) and Semantic Scholar's single-paper
  * one, each limited to FOCUS_TIME_LIMIT_MS. `related` stays empty — it isn't shown for the paper itself
  * — so these go in their own cache, never in metricsCache: a row elsewhere still gets its full metrics. A full
- * result already cached is used as it is. null when neither source has or gave the paper; never throws.
+ * result already cached is used as it is, if OpenAlex's answer had the paper. null when neither source has or gave
+ * the paper; never throws.
  */
 export function fetchFocusMetrics(doi: string): Promise<PaperMetrics | null> {
   const d = normalizeDoi(doi);
   if (!d) return Promise.resolve(null);
   const full = metricsCache.get(d);
-  if (full) return Promise.resolve(full);
+  if (full && !leftOut.has(d)) return Promise.resolve(full);
   if (focusMetricsCache.has(d)) return Promise.resolve(focusMetricsCache.get(d) ?? null);
   const pending = focusInflight.get(d);
   if (pending) return pending;
@@ -1379,13 +1401,14 @@ async function lookupFocusMetrics(d: string): Promise<PaperMetrics | null> {
     ),
   ]);
   const pct = oa.data?.citation_normalized_percentile;
+  if (oa.data?.is_retracted) knownRetracted.add(d);
   const m: PaperMetrics | null =
     oa.data || s2.data
       ? {
           citedByCount: typeof oa.data?.cited_by_count === 'number' ? oa.data.cited_by_count : 0,
           influential: s2.data?.influentialCitationCount ?? 0,
           topPercent: pct?.is_in_top_1_percent ? 1 : pct?.is_in_top_10_percent ? 10 : null,
-          retracted: !!oa.data?.is_retracted,
+          retracted: knownRetracted.has(d),
           related: [],
         }
       : null;
@@ -1437,7 +1460,7 @@ export async function fetchJournalMetrics(dois: string[]): Promise<Map<string, J
       const r = await oaFetch(
         `https://api.openalex.org/works?filter=doi:${doiFilter(batch)}` +
           `&select=doi,primary_location&per-page=${JOURNAL_BATCH}`,
-        { headers: { Accept: 'application/json' } }
+        { headers: { Accept: 'application/json' }, signal: timeLimit(SOURCE_TIME_LIMIT_MS) }
       );
       if (!r.ok) continue; // transient — leave uncached so a revisit retries
       const jr = (await r.json()) as {
@@ -1469,7 +1492,7 @@ export async function fetchJournalMetrics(dois: string[]): Promise<Map<string, J
       const r = await oaFetch(
         `https://api.openalex.org/sources?filter=ids.openalex:${batch.join('|')}` +
           `&select=id,display_name,summary_stats&per-page=${JOURNAL_BATCH}`,
-        { headers: { Accept: 'application/json' } }
+        { headers: { Accept: 'application/json' }, signal: timeLimit(SOURCE_TIME_LIMIT_MS) }
       );
       if (!r.ok) continue;
       const jr = (await r.json()) as {
@@ -1517,6 +1540,7 @@ export async function fetchJournalMetric(doi: string): Promise<JournalMetric | n
     if (sid === undefined) {
       const wr = await oaFetch(`https://api.openalex.org/works/doi:${encodeDoiPath(d)}?select=primary_location`, {
         headers: { Accept: 'application/json' },
+        signal: timeLimit(SOURCE_TIME_LIMIT_MS),
       });
       if (!wr.ok) return null; // transient — don't cache.
       const wj = (await wr.json()) as { primary_location?: { source?: { id?: string | null } | null } | null };
@@ -1529,6 +1553,7 @@ export async function fetchJournalMetric(doi: string): Promise<JournalMetric | n
     if (journalMetricBySource.has(sid)) return journalMetricBySource.get(sid) ?? null;
     const sr = await oaFetch(`https://api.openalex.org/sources/${sid}?select=display_name,summary_stats`, {
       headers: { Accept: 'application/json' },
+      signal: timeLimit(SOURCE_TIME_LIMIT_MS),
     });
     if (!sr.ok) return null; // transient — don't cache.
     const sj = (await sr.json()) as {
@@ -1651,9 +1676,9 @@ async function checked(
 /**
  * Asks every source about one DOI, recording each in `checks`. REFERENCES come from Crossref ALONE (the
  * most accurate, in the paper's order; other sites appear only as per-row LINKS in the UI) — unless
- * Crossref has NO reference data (common for preprints, books, unregistered works): then from the
- * Semantic Scholar + OpenAlex + OpenCitations union, so the list isn't falsely empty, paying that extra
- * fetch only when Crossref came back empty (S2 first, as it best keeps citation order). CITATIONS: the
+ * Crossref has NO reference data (common for preprints, books, unregistered works), or only entries that name
+ * no work: then from the Semantic Scholar + OpenAlex + OpenCitations union, so the list isn't falsely empty,
+ * paying that extra fetch only then (S2 first, as it best keeps citation order). CITATIONS: the
  * union of S2 + OpenAlex + OpenCitations (Crossref has no citing list). RELATED: OpenAlex related_works
  * ∪ S2 recommendations — topically related, NOT citation-linked.
  */
@@ -1671,7 +1696,7 @@ async function gatherSources(
     checked('related', 'Semantic', 'Semantic Scholar recommendations', checks, (t) => s2Recommendations(key, t), opts),
   ]);
   let refs: TaggedLists = [{ source: 'Crossref', papers: crRefs }];
-  if (crRefs.length === 0 && !opts?.signal?.aborted) {
+  if (!crRefs.some(namesWork) && !opts?.signal?.aborted) {
     const [s2Refs, oaRefs, ocRefs] = await Promise.all([
       checked('references', 'Semantic', 'Semantic Scholar references', checks, (t) => s2List(key, 'references', t), opts),
       checked('references', 'OpenAlex', 'OpenAlex references', checks, (t) => openAlexReferences(key, t), opts),
@@ -1870,12 +1895,14 @@ export interface NumberedRefList {
   numbered: boolean;
   /** Crossref, the unnumbered Semantic Scholar/OpenAlex/OpenCitations union, or nothing found. */
   source: 'Crossref' | 'other' | 'none';
+  /** How Crossref answered, when the list isn't its own. */
+  crossref?: SourceCheck;
 }
 
 /** One raw work as a RelatedPaper, without merging — a numbered list keeps every entry. */
 function toRelatedPaper(p: RawPaper, source: SourceName, order: number, index: Map<string, string>): RelatedPaper {
   const doi = normalizeDoi(p.doi);
-  const link = p.sourceUrl || (doi ? `https://doi.org/${doi}` : '');
+  const link = p.sourceUrl || (doi ? doiUrl(doi) : '');
   const lib = doi ? index.get(doi) : undefined;
   return {
     doi,
@@ -1897,9 +1924,10 @@ function toRelatedPaper(p: RawPaper, source: SourceName, order: number, index: M
 /**
  * A paper's reference list with citation numbers, for "Remzot: Convert Inline Citations". Crossref is
  * the only source that numbers references (through its deposit keys — see `numberReferences`). When
- * Crossref has no list, the Semantic Scholar + OpenAlex + OpenCitations union comes back UNNUMBERED,
- * sorted by title, so each reference can still be picked by hand. Titles are backfilled by DOI
- * (`enrichMissing`); `index` (DOI → library doc) flags entries already in Zotero/Items. Never throws.
+ * Crossref has no list (or one that names no work), the Semantic Scholar + OpenAlex + OpenCitations union comes
+ * back UNNUMBERED, sorted by title, so each reference can still be picked by hand. Titles are backfilled by DOI
+ * (`enrichMissing`); `index` (DOI → library doc) flags entries already in Zotero/Items. Each source gets
+ * SOURCE_TIME_LIMIT_MS, the details ENRICH_TIME_LIMIT_MS (review F33). Never throws.
  */
 export async function fetchNumberedReferences(
   doi: string,
@@ -1908,10 +1936,17 @@ export async function fetchNumberedReferences(
   const key = normalizeDoi(doi);
   if (!key) return { refs: [], numbered: false, source: 'none' };
 
-  const { entries, numbered } = await crossrefNumberedRefs(key);
-  if (entries.length) {
-    const papers = entries.map((e, i) => toRelatedPaper(crossrefToRaw(e.ref), 'Crossref', i, index));
-    await enrichMissing(papers);
+  const checks: SourceCheck[] = [];
+  const opts: GatherOptions = { timeoutMs: SOURCE_TIME_LIMIT_MS };
+  let { entries, numbered } = { entries: [], numbered: false } as Awaited<ReturnType<typeof crossrefNumberedRefs>>;
+  const crRefs = await checked('references', 'Crossref', 'Crossref references', checks, async (t) => {
+    ({ entries, numbered } = await crossrefNumberedRefs(key, t));
+    return entries.map((e) => crossrefToRaw(e.ref));
+  }, opts);
+  const crossref = checks[0];
+  const fromCrossref = async (): Promise<NumberedRefList> => {
+    const papers = crRefs.map((r, i) => toRelatedPaper(r, 'Crossref', i, index));
+    await enrichMissing(papers, timeLimit(ENRICH_TIME_LIMIT_MS));
     const perNumber = new Map<number, number>();
     for (const e of entries) perNumber.set(e.n, (perNumber.get(e.n) ?? 0) + 1);
     const seen = new Map<number, number>();
@@ -1919,16 +1954,17 @@ export async function fetchNumberedReferences(
       const k = seen.get(e.n) ?? 0;
       seen.set(e.n, k + 1);
       const shared = (perNumber.get(e.n) ?? 0) > 1;
-      const label = !numbered ? '' : shared ? `${e.n}${String.fromCharCode(97 + Math.min(k, 25))}` : String(e.n);
+      const label = !numbered || !e.n ? '' : shared ? `${e.n}${String.fromCharCode(97 + Math.min(k, 25))}` : String(e.n);
       return { n: numbered ? e.n : 0, part: e.part, label, paper: papers[i] };
     });
     return { refs, numbered, source: 'Crossref' };
-  }
+  };
+  if (crRefs.some(namesWork)) return fromCrossref();
 
   const [s2Refs, oaRefs, ocRefs] = await Promise.all([
-    s2List(key, 'references'),
-    openAlexReferences(key),
-    openCitationsList(key, 'references'),
+    checked('references', 'Semantic', 'Semantic Scholar references', checks, (t) => s2List(key, 'references', t), opts),
+    checked('references', 'OpenAlex', 'OpenAlex references', checks, (t) => openAlexReferences(key, t), opts),
+    checked('references', 'OpenCitations', 'OpenCitations references', checks, (t) => openCitationsList(key, 'references', t), opts),
   ]);
   const merged = mergeUnique(
     [
@@ -1939,9 +1975,9 @@ export async function fetchNumberedReferences(
     index,
     key
   );
-  if (!merged.length) return { refs: [], numbered: false, source: 'none' };
-  await enrichMissing(merged);
+  if (!merged.length) return crRefs.length ? fromCrossref() : { refs: [], numbered: false, source: 'none', crossref };
+  await enrichMissing(merged, timeLimit(ENRICH_TIME_LIMIT_MS));
   const name = (p: RelatedPaper): string => p.title || p.fallbackTitle || p.doi;
   merged.sort((a, b) => name(a).localeCompare(name(b)));
-  return { refs: merged.map((paper) => ({ n: 0, part: 0, label: '', paper })), numbered: false, source: 'other' };
+  return { refs: merged.map((paper) => ({ n: 0, part: 0, label: '', paper })), numbered: false, source: 'other', crossref };
 }

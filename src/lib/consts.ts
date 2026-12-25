@@ -54,11 +54,13 @@ export const SLOTS = {
   link: 'link',
   doi: 'doi',
   /**
-   * The item's DATE. Slot code stays `year` (reused for continuity with already-synced docs), but it
-   * now holds the date as a nested reference PATH Year-Month-Day under Zotero/Dates (e.g.
+   * The item's DATE of publication. Slot code stays `year` (reused for continuity with already-synced docs),
+   * but it now holds the date as a nested reference PATH Year-Month-Day under Zotero/Dates Published (e.g.
    * ‹2026›-‹07›-‹01›), like Collections render their ancestry path. Display name is "Date".
    */
   year: 'year',
+  /** The day the item was added to Zotero: a path like Date's, under Zotero/Dates Added (R-071). */
+  dateAdded: 'dateAdded',
   tags: 'tags',
   collections: 'collections',
   status: 'status',
@@ -93,10 +95,15 @@ export const UPDATABLE_FIELDS = [
   'link',
   'doi',
   'year',
+  'dateAdded',
   'collections',
   'status',
 ] as const;
 export type UpdatableField = (typeof UPDATABLE_FIELDS)[number];
+
+/** A field as the preview and the toasts call it: its property's name where the code says something else. */
+export const fieldLabel = (field: UpdatableField): string =>
+  field === 'year' ? 'date' : field === 'dateAdded' ? 'date added' : field;
 
 /**
  * Document hierarchy under the `Zotero` root. `items` holds the synced item docs; the rest are
@@ -108,10 +115,14 @@ export const HIERARCHY = {
   types: 'Types',
   authors: 'Authors',
   publications: 'Publications',
-  dates: 'Dates',
+  dates: 'Dates Published',
+  datesAdded: 'Dates Added',
   collections: 'Collections',
   statuses: 'Statuses',
 } as const;
+
+/** What a lookup document was called before: used under that name until a sync renames it (R-071). */
+export const OLD_DOC_NAMES: Readonly<Record<string, string | undefined>> = { [HIERARCHY.dates]: 'Dates' };
 
 /** Synced-storage keys for cross-device plugin state. */
 export const STORAGE = {
@@ -123,6 +134,8 @@ export const STORAGE = {
    * couldn't be pushed is still seen next run (R-065 review, 2026-12-05). Rewritten at the end of each Apply.
    */
   pushRecheck: 'pushRecheck',
+  /** The Zotero User ID of the library the pages here belong to: noted by an Apply that leaves none of another's (review F3). */
+  library: 'libraryUserId',
   /** The OpenAlex work id of each DOI in the library (semantic.ts `fetchLibraryWids`) — on this device only. */
   openAlexIds: 'openAlexIds',
 } as const;
@@ -160,6 +173,8 @@ export const SESSION = {
    * cached citation lists and asks the sources again.
    */
   citeRefresh: 'remzot-cite-refresh',
+  /** `lockPrefix + <what>`: a pane is adding that paper, or syncing that page (lib/lock.ts). */
+  lockPrefix: 'remzot-lock:',
 } as const;
 
 /** Widget file name (matches src/widgets/zotero_sync.tsx). */

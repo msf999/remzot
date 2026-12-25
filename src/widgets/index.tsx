@@ -34,7 +34,7 @@ async function onActivate(plugin: ReactRNPlugin) {
     title: 'Zotero API Key',
     description:
       'Create a key at https://www.zotero.org/settings/keys. Enable read AND write access — write ' +
-      'is needed to push Status/Rating/Tags back to Zotero and to add papers from the on-page menu ' +
+      'is needed to push Status/Rating/Tags and your notes back to Zotero, and to add papers to it ' +
       '(a read-only key still works for one-way import).',
   });
 
@@ -99,9 +99,11 @@ async function onActivate(plugin: ReactRNPlugin) {
           propertyType: PropertyType.URL, propertyLocation: PropertyLocation.ONLY_DOCUMENT },
         { code: SLOTS.doi, name: 'DOI', onlyProgrammaticModifying: true,
           propertyType: PropertyType.URL, propertyLocation: PropertyLocation.ONLY_DOCUMENT },
-        // "Date" — holds the date as a Year-Month-Day reference path into Zotero/Dates (slot code
-        // stays `year` for continuity with already-synced docs; see SLOTS.year in consts.ts).
+        // "Date" — holds the date as a Year-Month-Day reference path into Zotero/Dates Published (slot
+        // code stays `year` for continuity with already-synced docs; see SLOTS.year in consts.ts).
         { code: SLOTS.year, name: 'Date', onlyProgrammaticModifying: true,
+          propertyType: PropertyType.TEXT, propertyLocation: PropertyLocation.ONLY_DOCUMENT },
+        { code: SLOTS.dateAdded, name: 'Date Added', onlyProgrammaticModifying: true,
           propertyType: PropertyType.TEXT, propertyLocation: PropertyLocation.ONLY_DOCUMENT },
         { code: SLOTS.tags, name: 'Tags',
           propertyType: PropertyType.MULTI_SELECT, propertyLocation: PropertyLocation.ONLY_DOCUMENT },

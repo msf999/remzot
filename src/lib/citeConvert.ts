@@ -8,17 +8,19 @@
  * Incremental Everything when "Make new items Incremental" is on; one already in Zotero only gets its
  * RemNote doc; one already in both is just cited.
  *
- * Nothing is written until `convertCitations`. A rem whose citations changed after the scan is
- * skipped, never overwritten. The pure parsing and rewriting live in `citations.ts`.
+ * Nothing is written until `convertCitations`, which looks at each rem again right before writing it (review
+ * F27, F28): one whose citations changed after the scan, or that moved out of the paper, is skipped, never
+ * overwritten. A place that may not be a citation ("[001] direction") is left alone unless every place its
+ * number appears is like that and you ticked it. The pure parsing and rewriting live in `citations.ts`.
  */
 import { AppEvents, RemType, SelectionType, type PluginRem, type RichTextInterface, type RNPlugin } from '@remnote/plugin-sdk';
 import { contextOf, rewriteRichText, scanRichText, type FoundGroup, type GroupEdit } from './citations';
 import { CONVERT_WIDGET, SESSION, SLOTS, ZOTERO_ITEM_POWERUP } from './consts';
 import type { SyncLog } from './log';
 import { isPropertyRem, safeRichTextToString } from './notes';
-import { findItemsParent, type Library, normalizeDoi, paperDoi } from './library';
+import { findItemsDocs, type Library, normalizeDoi, paperDoi } from './library';
 import type { NumberedRefList, RelatedPaper } from './semantic';
-import { addRelatedItem, type SyncContext } from './sync';
+import { addRelatedItem, registeredPowerup, type SyncContext } from './sync';
 
 const COMMAND = 'Remzot: Convert Inline Citations';
 const NOT_PLACED = `Put the cursor in a rem of a paper under Zotero/Items, or open the paper, then run ${COMMAND} again.`;
@@ -32,13 +34,13 @@ const yieldToHost = (): Promise<void> => new Promise((resolve) => setTimeout(res
 
 export type ConvertTarget = { ok: true; paperId: string; rootIds: string[] } | { ok: false; message: string };
 
-/** The paper doc (a direct child of Items) that `remId` is or sits under; undefined otherwise. */
-async function paperOf(plugin: RNPlugin, remId: string, itemsId: string): Promise<string | undefined> {
+/** The paper doc (a direct child of Items — of any copy of it) that `remId` is or sits under; undefined otherwise. */
+async function paperOf(plugin: RNPlugin, remId: string, itemsIds: string[]): Promise<string | undefined> {
   let rem = await plugin.rem.findOne(remId);
   for (let depth = 0; rem && depth < 500; depth++) {
     const parentId = rem.parent;
     if (!parentId) return undefined;
-    if (parentId === itemsId) return rem._id;
+    if (itemsIds.includes(parentId)) return rem._id;
     rem = await plugin.rem.findOne(parentId);
   }
   return undefined;
@@ -77,7 +79,7 @@ export function trackEditorFocus(plugin: RNPlugin): void {
  * must sit in ONE paper's doc under Zotero/Items.
  */
 export async function resolveConvertTarget(plugin: RNPlugin): Promise<ConvertTarget> {
-  const items = await findItemsParent(plugin);
+  const items = (await findItemsDocs(plugin)).map((doc) => doc._id);
   const pane = await plugin.window.getFocusedPaneId().catch(() => undefined);
   const paneDoc = pane ? await plugin.window.getOpenPaneRemId(pane).catch(() => undefined) : undefined;
 
@@ -92,8 +94,7 @@ export async function resolveConvertTarget(plugin: RNPlugin): Promise<ConvertTar
     for (const key of [SESSION.lastSelection, SESSION.lastFocus]) {
       const kept = await plugin.storage.getSession<{ remIds: string[]; at: number }>(key).catch(() => undefined);
       if (!kept?.remIds?.length || Date.now() - kept.at > REMEMBERED_MS) continue;
-      const samePaper =
-        !paneDoc || !items || (await paperOf(plugin, kept.remIds[0], items._id)) === (await paperOf(plugin, paneDoc, items._id));
+      const samePaper = !paneDoc || (await paperOf(plugin, kept.remIds[0], items)) === (await paperOf(plugin, paneDoc, items));
       if (samePaper) {
         ids = [...kept.remIds];
         break;
@@ -103,10 +104,9 @@ export async function resolveConvertTarget(plugin: RNPlugin): Promise<ConvertTar
   if (!ids.length && paneDoc) ids = [paneDoc];
   if (!ids.length) return { ok: false, message: NOT_PLACED };
 
-  if (!items) return { ok: false, message: NOT_UNDER_ITEMS };
   let paperId: string | undefined;
   for (const id of ids) {
-    const paper = await paperOf(plugin, id, items._id);
+    const paper = await paperOf(plugin, id, items);
     if (!paper) return { ok: false, message: NOT_UNDER_ITEMS };
     if (paperId && paper !== paperId) return { ok: false, message: MIXED };
     paperId = paper;
@@ -189,7 +189,8 @@ function occurrencesIn(remId: string, field: 'text' | 'backText', rt: RichTextIn
 /**
  * Every citation group in the target rems and everything under them, in document order. Running on
  * the paper's own doc scans its whole body; property rems (Title, Authors, …) and portals — which show
- * rems that live elsewhere, RemNote's hidden References portal among them — are left out.
+ * rems that live elsewhere, RemNote's hidden References portal among them — are left out. Throws when RemNote
+ * doesn't give a rem's bullets: "no citations found" would be a wrong answer then.
  */
 export async function scanForCitations(plugin: RNPlugin, paperId: string, rootIds: string[]): Promise<ScanResult> {
   const roots: PluginRem[] = [];
@@ -211,7 +212,8 @@ export async function scanForCitations(plugin: RNPlugin, paperId: string, rootId
     // One host call gets the subtree, in document order; each RemObject carries its text and its true
     // `parent`. The walk follows `parent`, not a rem's own `children` list, which RemNote leaves EMPTY for
     // rems it hasn't loaded this session — a collapsed part of the doc, say (Gotchas; R-062).
-    const all: PluginRem[] = (await root.getDescendants().catch(() => [] as PluginRem[])) ?? [];
+    const all: PluginRem[] | undefined = await root.getDescendants().catch(() => undefined);
+    if (!Array.isArray(all)) throw new Error("RemNote didn't give all the bullets just now. Try again in a moment.");
     const kidsOf = new Map<string, PluginRem[]>();
     for (const r of all) {
       if (typeof r?.parent !== 'string') continue;
@@ -259,7 +261,8 @@ export interface Assignment {
 export interface NumberRow {
   n: number;
   occurrences: Occurrence[];
-  /** Set when EVERY place it appears looks like something other than a citation. */
+  /** Set when EVERY place it appears looks like something other than a citation. Ticked, those are converted all
+   *  the same; when only some places do, they are left alone (review F25). */
   doubt?: string;
   /** Why nothing was matched automatically. */
   missing?: string;
@@ -287,7 +290,7 @@ export function buildRows(scan: ScanResult, refs: NumberedRefList, lib: Library)
       const occurrences = byNumber.get(n) as Occurrence[];
       const doubtful = occurrences.filter((o) => o.doubt);
       const doubt = doubtful.length === occurrences.length ? doubtful[0].doubt : undefined;
-      const matches = refs.numbered
+      const matches = refs.numbered && n
         ? refs.refs.map((r, i) => ({ r, i })).filter(({ r }) => r.n === n)
         : [];
       if (!matches.length) {
@@ -326,11 +329,15 @@ export interface ConvertResult {
   remsSkipped: { remId: string; reason: string }[];
   groupsConverted: number;
   citesWritten: number;
+  /** Ticked numbers that stay in the text because not every paper ticked under them could be cited (review F29). */
+  numbersLeft: number[];
   /** The pages of the papers the popup's library didn't have, for the on-page menu. */
   added: { doi: string; remId: string }[];
 }
 
 export interface ConvertArgs {
+  /** The paper the citations belong to. */
+  paperId: string;
   scan: ScanResult;
   rows: NumberRow[];
   refs: NumberedRefList;
@@ -346,16 +353,27 @@ export interface ConvertCallbacks {
   onProgress?: (done: number, total: number) => void;
 }
 
-/** Same groups, same numbers, same order — the citations in a rem are unchanged since the scan. */
+/** Same groups, as written, in the same order, and still citations — unchanged since the scan. ("see [1]" that has
+ *  become "along the [1] direction" is not: `doubt` differs.) */
 const sameCitations = (stored: Occurrence[], fresh: Occurrence[]): boolean =>
-  stored.length === fresh.length &&
-  stored.every((o, i) => o.field === fresh[i].field && o.numbers.join(',') === fresh[i].numbers.join(','));
+  stored.length === fresh.length && stored.every((o, i) => o.raw === fresh[i].raw && o.doubt === fresh[i].doubt);
+
+/** Why the page the library lists for `doi` can't be cited: it is gone, or its DOI was changed since. '' when it can. */
+async function notThatPaper(plugin: RNPlugin, pageId: string, doi: string): Promise<string> {
+  const page = await plugin.rem.findOne(pageId);
+  if (!page) return 'its page in RemNote is gone — run the command again';
+  const now = await paperDoi(plugin, page);
+  if (now === null) return "RemNote didn't give the DOI of its page just now — try again in a moment";
+  return normalizeDoi(now) === doi ? '' : 'the DOI of its page has changed — run the command again';
+}
 
 /**
  * Convert the ticked matches. First every cited paper gets a doc — from the library, or added to
  * Zotero and RemNote — then each rem is rewritten: every group whose numbers resolved becomes
- * `\cite{‹ref›, …}`, and numbers that were not converted stay behind as "[n]". A rem whose citations
- * changed after the scan is skipped; other edits to it are fine (the groups are found afresh).
+ * `\cite{‹ref›, …}`, and numbers that were not converted stay behind as "[n]" — also one that stands for several
+ * papers when one of them couldn't be cited. Each side of a rem is read again right before it is written: one whose
+ * citations changed after the scan is skipped; other edits to it are fine (the groups are found afresh).
+ * Throws before anything is done when the plugin needs a reload (R-020).
  */
 export async function convertCitations(
   plugin: RNPlugin,
@@ -364,6 +382,7 @@ export async function convertCitations(
   log?: SyncLog
 ): Promise<ConvertResult> {
   log?.section('Convert inline citations');
+  await registeredPowerup(plugin);
   const ticked = new Map<number, number[]>();
   for (const row of args.rows)
     for (const a of row.assignments)
@@ -393,7 +412,10 @@ export async function convertCitations(
     const inLibrary = libraryDocFor(paper, args.lib);
     const earlier = paper.doi ? madeThisRun.get(paper.doi) : undefined;
     if (inLibrary) {
-      outcome = { refIndex, ok: true, remId: inLibrary, how: 'library', message: 'in your library' };
+      const why = await notThatPaper(plugin, inLibrary, paper.doi).catch(errMsg);
+      outcome = why
+        ? { refIndex, ok: false, how: 'failed', message: why }
+        : { refIndex, ok: true, remId: inLibrary, how: 'library', message: 'in your library' };
     } else if (earlier) {
       outcome = { refIndex, ok: true, remId: earlier, how: 'library', message: 'added earlier in this run' };
     } else if (!paper.doi) {
@@ -426,65 +448,64 @@ export async function convertCitations(
     await step();
   }
 
-  // 2) Rewrite the rems.
+  // 2) What each ticked number becomes: the pages of ALL the papers ticked under it, or nothing.
+  const pagesFor = new Map<number, string[]>();
+  const numbersLeft: number[] = [];
+  for (const [n, chosen] of ticked) {
+    const pages = chosen.map((i) => docFor.get(i)).filter((x): x is string => !!x);
+    if (pages.length === chosen.length) pagesFor.set(n, [...new Set(pages)]);
+    else numbersLeft.push(n);
+  }
+  if (numbersLeft.length) log?.log('convert', `Left as they are, since a paper under them could not be cited: ${numbersLeft.map((n) => `[${n}]`).join(', ')}.`);
+  /** Numbers whose every place is doubtful; the user ticked them knowing that. */
+  const allDoubtful = new Set(args.rows.filter((row) => row.doubt).map((row) => row.n));
+
+  // 3) Rewrite the rems.
   let remsChanged = 0;
   let groupsConverted = 0;
   let citesWritten = 0;
   const remsSkipped: ConvertResult['remsSkipped'] = [];
+  const itemsIds = (await findItemsDocs(plugin)).map((doc) => doc._id);
   for (const stored of remsToWrite) {
-    const rem = await plugin.rem.findOne(stored.id);
-    if (!rem) {
-      remsSkipped.push({ remId: stored.id, reason: 'it no longer exists' });
-      await step();
-      continue;
-    }
-    const fields: { field: 'text' | 'backText'; rt: RichTextInterface | undefined }[] = [
-      { field: 'text', rt: rem.text },
-      { field: 'backText', rt: rem.backText },
-    ];
-    const fresh = fields.map(({ field, rt }) => ({ field, rt, ...occurrencesIn(rem._id, field, rt) }));
-    if (!sameCitations(stored.occurrences, [...fresh[0].occurrences, ...fresh[1].occurrences])) {
-      remsSkipped.push({ remId: stored.id, reason: 'its citations changed after the scan — run the command again' });
-      log?.log('convert', `Skipped ${stored.id}: its citations changed after the scan.`);
-      await step();
-      continue;
-    }
-    let groups = 0;
-    let cites = 0;
+    let written = 0;
     try {
-      for (const f of fresh) {
+      for (const field of ['text', 'backText'] as const) {
+        const before = stored.occurrences.filter((o) => o.field === field);
+        if (!before.length) continue;
+        // Read afresh for each side: writing the first takes a moment, and the second may be edited in it.
+        const rem = await plugin.rem.findOne(stored.id);
+        if (!rem) throw new Skip('it no longer exists');
+        if ((await paperOf(plugin, rem._id, itemsIds)) !== args.paperId) throw new Skip('it was moved out of the paper');
+        const rt = rem[field];
+        const { found, occurrences } = occurrencesIn(rem._id, field, rt);
+        if (!rt || !sameCitations(before, occurrences)) throw new Skip('its citations changed after the scan — run the command again');
+
         const edits: GroupEdit[] = [];
-        f.found.forEach((g) => {
+        for (const g of found) {
           const remIds: string[] = [];
           const leftover: number[] = [];
           for (const n of g.group.numbers) {
-            const ids = (ticked.get(n) ?? []).map((i) => docFor.get(i)).filter((x): x is string => !!x);
-            if (!ids.length) leftover.push(n);
-            for (const id of ids) if (!remIds.includes(id)) remIds.push(id);
+            const pages = !g.group.doubt || allDoubtful.has(n) ? pagesFor.get(n) : undefined;
+            if (!pages) leftover.push(n);
+            for (const id of pages ?? []) if (!remIds.includes(id)) remIds.push(id);
           }
-          if (!remIds.length) return;
-          edits.push({ elIndex: g.elIndex, start: g.group.start, end: g.group.end, remIds, leftover });
-          groups++;
-          cites += remIds.length;
-        });
-        if (!edits.length || !f.rt) continue;
-        const next = rewriteRichText(f.rt, edits);
-        if (f.field === 'text') await rem.setText(next);
+          if (remIds.length) edits.push({ elIndex: g.elIndex, start: g.group.start, end: g.group.end, remIds, leftover });
+        }
+        if (!edits.length) continue;
+        const next = rewriteRichText(rt, edits);
+        if (field === 'text') await rem.setText(next);
         else await rem.setBackText(next);
-        log?.log(
-          'convert',
-          `Rem ${rem._id} (${f.field}): "${(f.rt as unknown[]).map(elementText).join('').slice(0, 160)}" → ${edits.length} group(s) converted.`
-        );
-      }
-      if (groups) {
-        remsChanged++;
-        groupsConverted += groups;
-        citesWritten += cites;
+        written += edits.length;
+        groupsConverted += edits.length;
+        citesWritten += edits.reduce((s, e) => s + e.remIds.length, 0);
+        log?.log('convert', `Rem ${rem._id} (${field}): "${(rt as unknown[]).map(elementText).join('').slice(0, 160)}" → ${edits.length} group(s) converted.`);
       }
     } catch (err) {
-      remsSkipped.push({ remId: stored.id, reason: `writing it failed: ${errMsg(err)}` });
-      log?.log('convert', `Writing ${stored.id} failed: ${errMsg(err)}`);
+      const reason = err instanceof Skip ? err.message : `writing it failed: ${errMsg(err)}`;
+      remsSkipped.push({ remId: stored.id, reason: written ? `one side of it was converted, the other not: ${reason}` : reason });
+      log?.log('convert', `Skipped ${stored.id}${written ? ' halfway' : ''}: ${reason}.`);
     }
+    if (written) remsChanged++;
     await step();
   }
 
@@ -495,14 +516,18 @@ export async function convertCitations(
       `${papers.filter((p) => p.how === 'adopted').length} given a RemNote doc, ` +
       `${papers.filter((p) => !p.ok).length} failed; ${remsSkipped.length} rem(s) skipped.`
   );
-  return { papers, remsChanged, remsSkipped, groupsConverted, citesWritten, added };
+  return { papers, remsChanged, remsSkipped, groupsConverted, citesWritten, numbersLeft, added };
 }
+
+/** Why a rem is left as it is. */
+class Skip extends Error {}
 
 // ───────────────────────── The command ─────────────────────────
 
 /** The command's action: check where it runs, then open the popup (which scans and matches). */
 export async function openConvertCitations(plugin: RNPlugin): Promise<void> {
   try {
+    await registeredPowerup(plugin);
     const target = await resolveConvertTarget(plugin);
     if (!target.ok) {
       await plugin.app.toast(target.message);

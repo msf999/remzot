@@ -13,11 +13,12 @@ import {
   type PaperOutcome,
   type ScanResult,
 } from '../lib/citeConvert';
+import { answerText } from '../lib/citeDebug';
 import { SESSION, SETTINGS } from '../lib/consts';
 import { type Library, readLibrary } from '../lib/library';
 import { SyncLog } from '../lib/log';
-import { fetchNumberedReferences, type NumberedRef, type NumberedRefList, setOpenAlexKeySource } from '../lib/semantic';
-import { buildSyncContext, type SyncContext } from '../lib/sync';
+import { fetchNumberedReferences, type NumberedRef, type NumberedRefList, setOpenAlexKeySource, sourceOutcome } from '../lib/semantic';
+import { buildSyncContext, registeredPowerup, type SyncContext } from '../lib/sync';
 import { fetchItemByKey, findZoteroItemByDoi } from '../lib/zoteroApi';
 
 /** Where a not-yet-in-library reference stands in Zotero (checked in the background). 'unknown': Zotero
@@ -52,10 +53,10 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-/** Flatten Zotero's collections into full-path options, sorted by path. Cycle-guarded. */
-function collectionPaths(collections: { key: string; name: string; parentKey: string | null }[]): { key: string; path: string }[] {
+/** Flatten Zotero's collections, those in its trash left out, into full-path options, sorted by path. Cycle-guarded. */
+function collectionPaths(collections: SyncContext['collections']): { key: string; path: string }[] {
   const byKey = new Map(collections.map((c) => [c.key, c]));
-  const pathOf = (c: { key: string; name: string; parentKey: string | null }): string => {
+  const pathOf = (c: SyncContext['collections'][number]): string => {
     const parts: string[] = [];
     const seen = new Set<string>();
     let cur: typeof c | undefined = c;
@@ -66,7 +67,10 @@ function collectionPaths(collections: { key: string; name: string; parentKey: st
     }
     return parts.join(' / ');
   };
-  return collections.map((c) => ({ key: c.key, path: pathOf(c) })).sort((a, b) => a.path.localeCompare(b.path));
+  return collections
+    .filter((c) => !c.trashed)
+    .map((c) => ({ key: c.key, path: pathOf(c) }))
+    .sort((a, b) => a.path.localeCompare(b.path));
 }
 
 /** "12. Title — Smith (2019)" for the dropdown, kept short enough to scan. Crossref has entries with
@@ -132,6 +136,7 @@ export const ConvertCitations = () => {
         const ctx = await plugin.widget.getWidgetContext<WidgetLocation.Popup>();
         const data = (ctx?.contextData ?? {}) as { paperId?: string; rootIds?: string[] };
         if (!data.paperId || !data.rootIds?.length) throw new Error('Run Remzot: Convert Inline Citations from a rem under a paper.');
+        await registeredPowerup(plugin);
         const p = await readPaper(plugin, data.paperId);
         if (!p) throw new Error('That paper no longer exists.');
         if (!p.doi) throw new Error(`${p.name} has no DOI, so Remzot can't get its reference list.`);
@@ -267,22 +272,24 @@ export const ConvertCitations = () => {
         return { text: 'in Zotero — its RemNote doc will be made' };
       case 'new':
         return { text: 'new — will be added to Zotero and RemNote' };
+      case 'unknown':
+        return { text: 'Could not check Zotero — Convert asks it again' };
       default:
-        return { text: 'not in your library — will be added' };
+        return { text: 'not in your library' };
     }
   };
 
   const collectionKeys = collChoice === 'host' ? hostCols : collChoice === 'none' ? [] : [collChoice];
 
   const handleConvert = async (): Promise<void> => {
-    if (!scan || !refs || !lib || busy || !tickedCount) return;
+    if (!paper || !scan || !refs || !lib || busy || !tickedCount) return;
     setPhase('converting');
     setProgress({ done: 0, total: 1 });
     const log = logRef.current;
     try {
       const res = await convertCitations(
         plugin,
-        { scan, rows, refs, lib, getContext, collectionKeys },
+        { paperId: paper.id, scan, rows, refs, lib, getContext, collectionKeys },
         {
           onPaper: (o) => setOutcomes((m) => new Map(m).set(o.refIndex, o)),
           onProgress: (done, total) => setProgress({ done, total }),
@@ -307,6 +314,7 @@ export const ConvertCitations = () => {
           (created ? ` — ${created} paper${created === 1 ? '' : 's'} added to Zotero` : '') +
           (adopted ? `, ${adopted} given a RemNote doc` : '') +
           (failed ? `, ${failed} failed` : '') +
+          (res.remsSkipped.length ? `, ${res.remsSkipped.length} rem${res.remsSkipped.length === 1 ? '' : 's'} skipped` : '') +
           '.'
       );
     } catch (err) {
@@ -329,8 +337,13 @@ export const ConvertCitations = () => {
       `${result.papers.filter((p) => p.how === 'adopted').length} from Zotero given a RemNote doc, ` +
       `${result.papers.filter((p) => p.how === 'existing-doc').length} found in both, ` +
       `${result.papers.filter((p) => !p.ok).length} failed.` +
+      (result.numbersLeft.length
+        ? ` Left as they were, since not every paper ticked under them could be cited: ${result.numbersLeft.map((n) => `[${n}]`).join(', ')}.`
+        : '') +
       (result.remsSkipped.length ? ` ${result.remsSkipped.length} rem(s) skipped: ${result.remsSkipped[0].reason}.` : '')
     : '';
+  // Why the list has no numbers although the paper may have them at Crossref: it couldn't be asked.
+  const crossrefFailed = refs?.crossref && sourceOutcome(refs.crossref) === 'failed' ? answerText(refs.crossref) : '';
   const progressPct = progress && progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
   const refOptions = useMemo(
     () =>
@@ -393,8 +406,9 @@ export const ConvertCitations = () => {
           </div>
           {refs.source === 'none' && (
             <div className="text-sm" style={{ color: WARNING }}>
-              No reference list was found for this paper (Crossref, Semantic Scholar, OpenAlex, OpenCitations), so there is
-              nothing to match against.
+              {crossrefFailed
+                ? `Crossref couldn't be asked for the reference list just now (${crossrefFailed}), and Semantic Scholar, OpenAlex and OpenCitations gave none. Close this and run the command again in a moment.`
+                : 'No reference list was found for this paper (Crossref, Semantic Scholar, OpenAlex, OpenCitations), so there is nothing to match against.'}
             </div>
           )}
           {refs.source === 'Crossref' && !refs.numbered && (
@@ -404,8 +418,10 @@ export const ConvertCitations = () => {
           )}
           {refs.source === 'other' && (
             <div className="text-sm" style={{ color: WARNING }}>
-              Crossref has no reference list for this paper; the list comes from Semantic Scholar, OpenAlex and
-              OpenCitations without numbers — pick each reference.
+              {crossrefFailed
+                ? `Crossref couldn't be asked for the reference list just now (${crossrefFailed}). Close this and run the command again in a moment — or pick each reference: this list, from`
+                : 'Crossref has no reference list for this paper that names the works; the list, from'}{' '}
+              Semantic Scholar, OpenAlex and OpenCitations, has no numbers{crossrefFailed ? '.' : ' — pick each reference.'}
             </div>
           )}
         </>
@@ -480,7 +496,9 @@ export const ConvertCitations = () => {
                   <div className="text-xs" style={{ paddingLeft: '6.6rem', color: WARNING }}>
                     {row.doubt
                       ? `Left unticked — this may not be a citation: ${row.doubt}.`
-                      : `${doubtful} of ${row.occurrences.length} places may not be a citation (${row.occurrences.find((o) => o.doubt)?.doubt}).`}
+                      : `${doubtful} of ${row.occurrences.length} places may not be a citation (${row.occurrences.find((o) => o.doubt)?.doubt}) and stay${
+                          doubtful === 1 ? 's' : ''
+                        } as written.`}
                   </div>
                 )}
                 <div className="text-xs rn-clr-content-secondary" style={{ paddingLeft: '6.6rem' }}>

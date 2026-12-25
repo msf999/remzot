@@ -7,7 +7,7 @@
 import type { RNPlugin } from '@remnote/plugin-sdk';
 import { SETTINGS } from './consts';
 import type { SyncLog } from './log';
-import { normalizeDoi } from './library';
+import { bareDoi, normalizeDoi } from './library';
 
 /** A Zotero creator (author/editor/translator/…). People have first/last; institutions have `name`. */
 export interface ZoteroCreator {
@@ -42,6 +42,8 @@ export interface ZoteroItem {
     encyclopediaTitle?: string;
     dictionaryTitle?: string;
     date?: string;
+    /** When the item was added to Zotero, in UTC: `2024-05-03T14:20:00Z`. */
+    dateAdded?: string;
     url?: string;
     DOI?: string;
     /** Free-text "extra" field; books/reports/theses/preprints often put `DOI: 10.x` here. */
@@ -66,12 +68,16 @@ export interface ZoteroCollection {
   key: string;
   name: string;
   parentKey: string | null;
+  /** In Zotero's trash: the list still names it, but nothing should be filed there. */
+  trashed: boolean;
 }
 
 const ZOTERO_API_BASE = 'https://api.zotero.org';
 const PAGE_LIMIT = 100;
 /** Zotero accepts at most 50 objects per create/update request (413 beyond that). */
 export const ZOTERO_WRITE_BATCH = 50;
+/** …and at most 50 keys in one `itemKey=` or `collectionKey=`. */
+const KEYS_PER_REQUEST = 50;
 
 /**
  * Shared flow-control state for every api.zotero.org request in this session.
@@ -119,6 +125,23 @@ export function zoteroThrottleReport(): { retries: number; pausedMs: number } {
   return r;
 }
 
+/** One Zotero request gets this long, its answer's body included (a page of 100 papers takes 3–9 s). */
+const REQUEST_LIMIT_MS = 120_000;
+/** Citoid asks the publisher's page in turn, which can take a while. */
+const CITOID_LIMIT_MS = 60_000;
+
+/** `fetch` with a time limit (R-016). It holds for reading the answer too: after it, `res.json()` fails with
+ *  the same words. An abort by the caller's own signal stays an abort. */
+async function fetchWithin(ms: number, who: string, url: string, init: RequestInit = {}): Promise<Response> {
+  const own = new AbortController();
+  const outer = init.signal;
+  if (outer?.aborted) throw abortError();
+  outer?.addEventListener('abort', () => own.abort(abortError()), { once: true });
+  // Left running once the headers are there: aborting a request that is over does nothing.
+  setTimeout(() => own.abort(new Error(`${who} didn't answer within ${Math.round(ms / 1000)} seconds`)), ms);
+  return fetch(url, { ...init, signal: own.signal });
+}
+
 /**
  * `fetch` for the Zotero API that honours the documented flow control, so a large run (e.g. one
  * note per library item) cannot hammer the service into throttling us out.
@@ -126,10 +149,11 @@ export function zoteroThrottleReport(): { retries: number; pausedMs: number } {
 async function zoteroFetch(url: string, init?: RequestInit): Promise<Response> {
   const MAX_ATTEMPTS = 6;
   for (let attempt = 0; ; attempt += 1) {
-    const wait = zoteroPauseUntil - Date.now();
-    if (wait > 0) await sleep(Math.min(wait, 60_000), init?.signal ?? undefined);
+    // In steps, since a request under way meanwhile can lengthen the pause.
+    for (let wait = zoteroPauseUntil - Date.now(); wait > 0; wait = zoteroPauseUntil - Date.now())
+      await sleep(Math.min(wait, 60_000), init?.signal ?? undefined);
 
-    const res = await fetch(url, init);
+    const res = await fetchWithin(REQUEST_LIMIT_MS, 'Zotero', url, init);
 
     // A `Backoff` on any response means "slow down" — respect it for subsequent requests.
     const backoff = Number(res.headers.get('Backoff'));
@@ -318,10 +342,131 @@ export function generateCitekey(item: ZoteroItem): string {
 export type FetchProgressFn = (fetched: number, total: number) => void;
 
 /**
+ * What is wrong with a `format=versions` answer, if anything. The key of every entry there is, in one answer: what it
+ * doesn't name counts as gone, so it must be whole. Without its notes, say, every paper would get a second one. It
+ * comes with its own count.
+ */
+const notWhole = (keys: unknown, total: number): string | undefined => {
+  const listed = Array.isArray(keys) ? 0 : Object.keys((keys as object) ?? {}).length;
+  return listed < total ? `its list of keys is not complete (${listed} of ${total})` : undefined;
+};
+
+/** A Zotero list to read whole. */
+interface ZoteroList {
+  /** Its address below the library: `/items/top`, `/collections`, `/items`, `/items/<key>/children`. */
+  path: string;
+  /** What else to ask for, e.g. `itemType=note`. */
+  query?: string;
+  /** How its error message begins; the status follows. */
+  failed: string;
+  /** The log tag. */
+  section: string;
+  /** False when the caller reports the error itself. */
+  toast?: boolean;
+}
+
+/** An entry of a list, as far as reading it goes. */
+interface ListEntry {
+  key: string;
+  version?: number;
+}
+
+/** A list as Zotero had it at one moment. */
+interface WholeList<T> {
+  entries: T[];
+  /** The library's version at that moment, 0 when Zotero doesn't say. */
+  version: number;
+  /** Entries Zotero lists but didn't hand over; normally 0. */
+  missing: number;
+}
+
+/**
+ * Read a whole Zotero list, as it was at ONE moment.
+ *
+ * Zotero pages by position. When the library changes between two pages, an entry comes twice, or is skipped
+ * without a word: trash a paper of page 1, and the first one of page 2 moves up into the page already read. Get
+ * from Zotero then offered to delete the page of a paper that was still there (review F7). So a list that takes
+ * more than one page is compared, at the end, with `format=versions`: there Zotero names every entry with its
+ * version in ONE answer (1,500 of them in 0.6 s). What is missing or older is asked for by key; what is no longer
+ * listed is dropped. The library may change all the while: every annotation and every page turned counts as a
+ * change in Zotero, so waiting for a quiet minute would fail whenever it is in use.
+ */
+async function readList<T extends ListEntry>(
+  plugin: RNPlugin,
+  list: ZoteroList,
+  log?: SyncLog,
+  onProgress?: FetchProgressFn,
+  signal?: AbortSignal
+): Promise<WholeList<T>> {
+  const { userId, headers } = await readZoteroCreds(plugin, log);
+  const library = `${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}`;
+  const fail = async (why: string): Promise<never> => {
+    const msg = `${list.failed}: ${why}`;
+    log?.log(list.section, `ERROR: ${msg}`);
+    if (list.toast === false) throw new Error(msg);
+    await plugin.app.toast(msg);
+    throw toastedError(msg);
+  };
+  const ask = async <B>(path: string, query: string): Promise<{ body: B; total: number; version: number }> => {
+    const res = await zoteroFetch(`${library}${path}?${query}`, { headers, signal });
+    if (!res.ok) await fail(`HTTP ${res.status} ${res.statusText}`);
+    return {
+      body: (await res.json()) as B,
+      total: Number(res.headers.get('Total-Results')) || 0,
+      version: Number(res.headers.get('Last-Modified-Version')) || 0,
+    };
+  };
+  const listQuery = list.query ? `${list.query}&` : '';
+  const entries = new Map<string, T>();
+  const keep = (page: T[]) => page.forEach((e) => entries.set(e.key, e)); // the last one read wins
+
+  log?.log(list.section, `Endpoint: GET ${library}${list.path} (${PAGE_LIMIT} a page).`);
+  let version = 0;
+  let pages = 0;
+  let total = 0;
+  for (let start = 0; ; start += PAGE_LIMIT) {
+    const page = await ask<T[]>(list.path, `${listQuery}limit=${PAGE_LIMIT}&start=${start}`);
+    keep(page.body);
+    pages += 1;
+    ({ total, version } = page);
+    log?.log(list.section, `Page ${pages}: ${page.body.length} returned; ${entries.size} so far${total ? ` of ${total}` : ''}.`);
+    onProgress?.(entries.size, total);
+    // A page with fewer than it can hold is the last one, unless Zotero counts more.
+    if (total ? start + PAGE_LIMIT >= total : page.body.length < PAGE_LIMIT) break;
+  }
+  if (pages === 1 && entries.size >= total) return { entries: [...entries.values()], version, missing: 0 };
+
+  const all = await ask<Record<string, number>>(list.path, `${listQuery}format=versions`);
+  const wrong = notWhole(all.body, all.total || 1);
+  if (wrong) await fail(wrong);
+  let gone = 0;
+  for (const key of [...entries.keys()])
+    if (!(key in all.body)) {
+      entries.delete(key);
+      gone += 1;
+    }
+  const want = Object.keys(all.body).filter((key) => (entries.get(key)?.version ?? -1) < all.body[key]);
+  const [path, byKey] = list.path === '/collections' ? ['/collections', 'collectionKey'] : ['/items', 'itemKey'];
+  for (let i = 0; i < want.length; i += KEYS_PER_REQUEST)
+    keep((await ask<T[]>(path, `${byKey}=${want.slice(i, i + KEYS_PER_REQUEST).join(',')}&limit=${KEYS_PER_REQUEST}`)).body);
+  const missing = want.filter((key) => !entries.has(key)).length;
+  log?.log(
+    list.section,
+    `Compared with Zotero's list of all ${Object.keys(all.body).length} keys (library version ${all.version})` +
+      (gone || want.length
+        ? `: it changed while it was being read — ${want.length} fetched again, ${gone} no longer there.`
+        : ': complete.') +
+      (missing ? ` ${missing} of them Zotero did not hand over.` : '')
+  );
+  return { entries: [...entries.values()], version: all.version, missing };
+}
+
+/**
  * Fetch every top-level item from the user's personal Zotero library.
- * Uses the `/items/top` endpoint (excludes child notes/attachments) and paginates
- * 100 items at a time. Throws (after a toast) if credentials are missing or a request fails.
- * Calls `onProgress` after each page (total comes from the `Total-Results` header).
+ * Uses the `/items/top` endpoint (excludes child notes/attachments), 100 items at a time (`readList`).
+ * Throws (after a toast) if credentials are missing or a request fails.
+ * Calls `onProgress` after each page (total comes from the `Total-Results` header), and once at the end with the
+ * papers read and the papers there are: fewer read than there are means that the download is incomplete.
  */
 export async function fetchTopItems(
   plugin: RNPlugin,
@@ -337,71 +482,17 @@ export async function fetchTopItems(
   // Never log the key itself — only whether it's set and how long it is.
   log?.log('fetch', `API Key setting: ${apiKey ? `present (${apiKey.length} chars)` : '(missing)'}`);
 
-  if (!userId || !apiKey) {
-    const msg = 'Set your Zotero User ID and API Key in the plugin settings first.';
-    log?.log('fetch', `ERROR: ${msg}`);
-    await plugin.app.toast(msg);
-    throw toastedError(msg);
-  }
-
-  const headers = { 'Zotero-API-Key': apiKey, 'Zotero-API-Version': '3' };
-  // Keyed, not a plain list: offset paging (`start=`) can hand back the same item on two pages if the
-  // library changes mid-fetch, and two create rows sharing the id `c:<key>` would let ONE tick create
-  // TWO documents (the duplicate-key guard only cleans that up on the NEXT run). Last page wins.
-  const byKey = new Map<string, ZoteroItem>();
-  let repeated = 0;
-  let start = 0;
-  let pageNum = 0;
-  let dropped = 0;
-
-  log?.log(
-    'fetch',
-    `Endpoint: GET ${ZOTERO_API_BASE}/users/${userId}/items/top (personal library, paginating ${PAGE_LIMIT}/page).`
+  const read = await readList<ZoteroItem>(
+    plugin,
+    { path: '/items/top', failed: 'Zotero API request failed', section: 'fetch' },
+    log,
+    onProgress,
+    signal
   );
-
-  while (true) {
-    const url = `${ZOTERO_API_BASE}/users/${encodeURIComponent(
-      userId
-    )}/items/top?limit=${PAGE_LIMIT}&start=${start}`;
-
-    pageNum += 1;
-    log?.log('fetch', `Requesting page ${pageNum} (start=${start})…`);
-    const res = await zoteroFetch(url, { headers, signal });
-    if (!res.ok) {
-      const msg = `Zotero API request failed: HTTP ${res.status} ${res.statusText}`;
-      log?.log('fetch', `ERROR on page ${pageNum}: ${msg}`);
-      await plugin.app.toast(msg);
-      throw toastedError(msg);
-    }
-
-    const totalResults = res.headers.get('Total-Results');
-    const page = (await res.json()) as ZoteroItem[];
-    let keptInPage = 0;
-    for (const item of page) {
-      const type = item.data?.itemType;
-      // `/top` already excludes these, but guard defensively.
-      if (type === 'attachment' || type === 'note') {
-        dropped += 1;
-        continue;
-      }
-      if (byKey.has(item.key)) repeated += 1;
-      byKey.set(item.key, item);
-      keptInPage += 1;
-    }
-    log?.log(
-      'fetch',
-      `Page ${pageNum}: HTTP ${res.status}, ${page.length} returned, ${keptInPage} kept` +
-        (totalResults ? ` (library reports Total-Results=${totalResults}).` : '.')
-    );
-    onProgress?.(byKey.size, Number(totalResults) || 0);
-
-    if (page.length < PAGE_LIMIT) break;
-    start += PAGE_LIMIT;
-  }
-
-  const items = [...byKey.values()];
-  if (repeated)
-    log?.log('fetch', `${repeated} item(s) came back on more than one page (library changed mid-fetch); deduped by key.`);
+  // `/top` lists notes and files that hang under no paper as well.
+  const items = read.entries.filter((it) => it.data?.itemType !== 'attachment' && it.data?.itemType !== 'note');
+  const dropped = read.entries.length - items.length;
+  onProgress?.(items.length, items.length + read.missing);
   const byType = new Map<string, number>();
   for (const it of items) {
     const t = it.data?.itemType ?? '(unknown)';
@@ -413,7 +504,7 @@ export async function fetchTopItems(
     .join(', ');
   log?.log(
     'fetch',
-    `Fetched ${items.length} top-level item(s) across ${pageNum} page(s); ${dropped} attachment/note dropped.`
+    `Fetched ${items.length} top-level item(s); ${dropped} attachment/note dropped.`
   );
   if (typeSummary) log?.log('fetch', `By item type: ${typeSummary}.`);
 
@@ -482,43 +573,32 @@ export async function fetchCollections(
   log?: SyncLog,
   signal?: AbortSignal
 ): Promise<ZoteroCollection[]> {
-  const { userId, headers } = await readZoteroCreds(plugin, log);
-  const out: ZoteroCollection[] = [];
-  let start = 0;
-  let pageNum = 0;
-  log?.log(
-    'fetch',
-    `Endpoint: GET ${ZOTERO_API_BASE}/users/${userId}/collections (paginating ${PAGE_LIMIT}/page).`
+  const read = await readList<ListEntry & { data?: { name?: string; parentCollection?: string | false; deleted?: boolean | number } }>(
+    plugin,
+    { path: '/collections', failed: 'Zotero collections request failed', section: 'fetch' },
+    log,
+    undefined,
+    signal
   );
-  while (true) {
-    const url = `${ZOTERO_API_BASE}/users/${encodeURIComponent(
-      userId
-    )}/collections?limit=${PAGE_LIMIT}&start=${start}`;
-    pageNum += 1;
-    const res = await zoteroFetch(url, { headers, signal });
-    if (!res.ok) {
-      const msg = `Zotero collections request failed: HTTP ${res.status} ${res.statusText}`;
-      log?.log('fetch', `ERROR on collections page ${pageNum}: ${msg}`);
-      await plugin.app.toast(msg);
-      throw toastedError(msg);
-    }
-    const page = (await res.json()) as {
-      key: string;
-      data?: { name?: string; parentCollection?: string | false };
-    }[];
-    for (const c of page) {
-      out.push({
-        key: c.key,
-        name: (c.data?.name ?? '').trim() || '(unnamed collection)',
-        parentKey: c.data?.parentCollection || null,
-      });
-    }
-    log?.log('fetch', `Collections page ${pageNum}: ${page.length} returned (total so far ${out.length}).`);
-    if (page.length < PAGE_LIMIT) break;
-    start += PAGE_LIMIT;
-  }
+  const out = read.entries.map((c) => ({
+    key: c.key,
+    name: (c.data?.name ?? '').trim() || '(unnamed collection)',
+    parentKey: c.data?.parentCollection || null,
+    trashed: !!c.data?.deleted,
+  }));
   log?.log('fetch', `Fetched ${out.length} collection(s).`);
   return out;
+}
+
+/** The key of every paper in Zotero now, its trash left out: one answer. Throws if it doesn't come. */
+export async function topItemKeys(plugin: RNPlugin, log?: SyncLog): Promise<Set<string>> {
+  const { userId, headers } = await readZoteroCreds(plugin, log);
+  const res = await zoteroFetch(`${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}/items/top?format=versions`, { headers });
+  if (!res.ok) throw new Error(`Zotero's list of papers: HTTP ${res.status}`);
+  const keys = (await res.json()) as Record<string, number>;
+  const wrong = notWhole(keys, Number(res.headers.get('Total-Results')) || 0);
+  if (wrong) throw new Error(`Zotero's list of papers: ${wrong}`);
+  return new Set(Object.keys(keys));
 }
 
 /** Built-in fallback item-type → English label map (used if /itemTypes can't be fetched). */
@@ -625,104 +705,83 @@ export interface ZoteroNote {
   note: string;
 }
 
+/** A note as Zotero's lists give it. */
+type RawNote = ListEntry & { data?: { key?: string; version?: number; parentItem?: string; note?: string; deleted?: unknown } };
+
+/** Zotero leaves the trash out of its lists; this guards it anyway, so a note Remzot moved to the trash is never
+ *  offered again or written to (R-031). */
+const toNotes = (raw: RawNote[]): ZoteroNote[] =>
+  raw
+    .filter((r) => !r.data?.deleted)
+    .map((r) => ({
+      key: r.data?.key ?? r.key,
+      version: r.data?.version ?? r.version ?? 0,
+      parentItem: r.data?.parentItem,
+      note: r.data?.note ?? '',
+    }));
+
 /**
- * Every note item in the personal library, in ONE paginated sweep.
+ * Every note item in the personal library, in ONE paginated sweep, with the library's version at that moment.
  *
  * Deliberately not `/items/<key>/children` per item — that would be one request per library
  * item (~1500). `?itemType=note` over `/items` returns child notes too (unlike `/items/top`,
  * which excludes them), each carrying its own `parentItem`, `key` and `version`.
+ *
+ * `since`: only the notes made or changed after that library version. An Apply asks it before it makes notes, for
+ * those that arrived after the preview (review F13).
  */
 export async function fetchAllNotes(
   plugin: RNPlugin,
   log?: SyncLog,
   onProgress?: FetchProgressFn,
-  signal?: AbortSignal
-): Promise<ZoteroNote[]> {
-  const { userId, headers } = await readZoteroCreds(plugin, log);
-  const notes: ZoteroNote[] = [];
-  let start = 0;
-  let pageNum = 0;
-  let reportedTotal = 0;
-
-  log?.section('Fetch Zotero notes');
-  log?.log('notes', `Endpoint: GET ${ZOTERO_API_BASE}/users/${userId}/items?itemType=note`);
-
-  while (true) {
-    const url =
-      `${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}/items` +
-      `?itemType=note&limit=${PAGE_LIMIT}&start=${start}`;
-    pageNum += 1;
-    const res = await zoteroFetch(url, { headers, signal });
-    if (!res.ok) {
-      const msg = `Zotero note fetch failed: HTTP ${res.status} ${res.statusText}`;
-      log?.log('notes', `ERROR on page ${pageNum}: ${msg}`);
-      await plugin.app.toast(msg);
-      throw toastedError(msg);
-    }
-    const totalHeader = Number(res.headers.get('Total-Results'));
-    if (Number.isFinite(totalHeader) && totalHeader > 0) reportedTotal = totalHeader;
-
-    const page = (await res.json()) as {
-      key: string;
-      version: number;
-      data?: { key?: string; version?: number; parentItem?: string; note?: string; deleted?: unknown };
-    }[];
-    for (const raw of page) {
-      const d = raw.data ?? {};
-      // Zotero leaves the trash out of item lists by default; this guards it anyway, so a note
-      // Remzot moved to the trash is never offered again or written to (R-031).
-      if (d.deleted) continue;
-      notes.push({
-        key: d.key ?? raw.key,
-        version: d.version ?? raw.version,
-        parentItem: d.parentItem,
-        note: d.note ?? '',
-      });
-    }
-    log?.log('notes', `Page ${pageNum}: ${page.length} note(s); ${notes.length} total so far.`);
-    onProgress?.(notes.length, reportedTotal || notes.length);
-
-    if (page.length < PAGE_LIMIT) break;
-    start += PAGE_LIMIT;
-  }
-
+  signal?: AbortSignal,
+  since?: number
+): Promise<{ notes: ZoteroNote[]; version: number }> {
+  if (since === undefined) log?.section('Fetch Zotero notes');
+  const read = await readList<RawNote>(
+    plugin,
+    {
+      path: '/items',
+      query: `itemType=note${since === undefined ? '' : `&since=${since}`}`,
+      failed: 'Zotero note fetch failed',
+      section: 'notes',
+      toast: since === undefined,
+    },
+    log,
+    onProgress,
+    signal
+  );
+  // A note nobody told us about would be made a second time.
+  if (read.missing) throw new Error(`Zotero didn't give ${read.missing} of its notes. Please try again.`);
+  const notes = toNotes(read.entries);
   log?.log('notes', `Fetched ${notes.length} note item(s) from Zotero.`);
-  return notes;
+  return { notes, version: read.version };
 }
 
-/** The child notes of ONE item — used by the per-item Sync, where a full sweep would be waste. */
+/**
+ * The child notes of ONE item — used by the per-item Sync, where a full sweep would be waste.
+ *
+ * NEVER an empty list when a request failed: that means "this item has no notes", and the caller would make a
+ * SECOND copy of a note that exists. It throws, and syncSingleItem reports that the notes weren't sent.
+ */
 export async function fetchItemChildNotes(
   plugin: RNPlugin,
   itemKey: string,
   log?: SyncLog
 ): Promise<ZoteroNote[]> {
-  const { userId, headers } = await readZoteroCreds(plugin, log);
-  const url =
-    `${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}/items/` +
-    `${encodeURIComponent(itemKey)}/children?itemType=note`;
-  const res = await zoteroFetch(url, { headers });
-  if (!res.ok) {
-    // NEVER `return []` here: an empty array means "this item has no notes", so swallowing a 429
-    // or a transient 5xx would make the caller create a SECOND copy of a note that already exists.
-    // Throwing lets syncSingleItem's catch skip the note push and report it instead.
-    const msg = `Zotero child-note fetch failed for ${itemKey}: HTTP ${res.status} ${res.statusText}.`;
-    log?.log('notes', `ERROR: ${msg}`);
-    throw new Error(msg);
-  }
-  const page = (await res.json()) as {
-    key: string;
-    version: number;
-    data?: { key?: string; version?: number; parentItem?: string; note?: string; deleted?: unknown };
-  }[];
-  // A trashed note must never be updated: the per-item Sync would write the user's notes into it.
-  return page
-    .filter((raw) => !raw.data?.deleted)
-    .map((raw) => ({
-      key: raw.data?.key ?? raw.key,
-      version: raw.data?.version ?? raw.version,
-      parentItem: raw.data?.parentItem,
-      note: raw.data?.note ?? '',
-    }));
+  const read = await readList<RawNote>(
+    plugin,
+    {
+      path: `/items/${encodeURIComponent(itemKey)}/children`,
+      query: 'itemType=note',
+      failed: `Zotero child-note fetch failed for ${itemKey}`,
+      section: 'notes',
+      toast: false,
+    },
+    log
+  );
+  if (read.missing) throw new Error(`Zotero didn't give ${read.missing} of the notes of ${itemKey}.`);
+  return toNotes(read.entries);
 }
 
 /**
@@ -880,11 +939,20 @@ export async function createChildNotes(
       log?.log('apply', `  note batch ${start}-${start + chunk.length - 1} failed: ${msg}`);
       continue;
     }
-    const body = (await res.json()) as {
+    let body: {
       successful?: Record<string, { key?: string; version?: number; data?: { key?: string; version?: number } }>;
       unchanged?: Record<string, unknown>;
       failed?: Record<string, { code?: number; message?: string }>;
     };
+    try {
+      body = await res.json();
+    } catch (err) {
+      // Zotero took the batch, but its answer can't be read: the notes are probably there. The next Get finds them.
+      const msg = `Zotero's answer could not be read (${err instanceof Error ? err.message : String(err)}); the note may be there all the same`;
+      for (let j = 0; j < chunk.length; j += 1) out[start + j] = { ok: false, error: msg };
+      log?.log('apply', `  note batch ${start}-${start + chunk.length - 1}: ${msg}.`);
+      continue;
+    }
     for (let j = 0; j < chunk.length; j += 1) {
       const idx = String(j);
       const good = body.successful?.[idx];
@@ -997,7 +1065,7 @@ export async function fetchCitoidItem(doi: string, log?: SyncLog): Promise<Citoi
   if (!clean) throw new CitoidNotFound(doi || '(empty)');
   const url = `https://en.wikipedia.org/api/rest_v1/data/citation/zotero/${encodeURIComponent(clean)}`;
   log?.log('apply', `Citoid: GET ${url}`);
-  const res = await fetch(url, { headers: { Accept: 'application/json; charset=utf-8' } });
+  const res = await fetchWithin(CITOID_LIMIT_MS, 'Citoid', url, { headers: { Accept: 'application/json; charset=utf-8' } });
   if (res.status === 404) {
     log?.log('apply', `Citoid 404 for ${clean}.`);
     throw new CitoidNotFound(clean);
@@ -1072,27 +1140,40 @@ const TITLE_STOPWORDS = new Set(['with', 'from', 'that', 'this', 'their', 'into'
  * Distinctive title words for a Zotero quick search: letters only, four or more long, stopwords left
  * out. Zotero ANDs the words in any order (verified 2026-11-05), and LaTeX, formulas ("ZnSnN2",
  * "$p$-type") and punctuation are written differently in Crossref and in Zotero, so only plain words
- * are used.
+ * are used. A title without a word that long ("The ABC of DFT") is searched by the words it has.
  */
 export function titleSearchWords(title: string, max = 6): string {
-  return (title.match(/[A-Za-z]+/g) ?? [])
-    .filter((w) => w.length >= 4 && !TITLE_STOPWORDS.has(w.toLowerCase()))
-    .slice(0, max)
-    .join(' ');
+  const words = title.normalize('NFC').match(/\p{L}{2,}/gu) ?? [];
+  const long = words.filter((w) => w.length >= 4 && !TITLE_STOPWORDS.has(w.toLowerCase()));
+  return (long.length ? long : words).slice(0, max).join(' ');
+}
+
+/** A quick search is read up to this many hits; more than that means its words are too common to find a paper by. */
+const SEARCH_HITS_MAX = 500;
+/** With more papers in Zotero than this without a page, an Add doesn't look at each of them (six requests). */
+const WITHOUT_PAGE_MAX = 300;
+
+/** What else to look for a paper by, besides its title and its DOI. */
+interface AlsoLookBy {
+  /** The first author's last name and the year: "Perdew 1996". */
+  authorYear?: string;
+  /** Items to look at whatever their title: the pages whose DOI RemNote didn't give (R-069). */
+  keys?: string[];
+  /** Whether a Zotero key has a page. Zotero's papers that have none are then looked at too, whatever their title. */
+  hasPage?: (key: string) => boolean;
 }
 
 /**
  * Authoritative "is this DOI already in my Zotero library?" check, confirmed by an exact normalized
- * DOI match (`DOI` field, or the `DOI:` line books and reports keep in `extra`; trashed items ignored).
- * Used to avoid creating a DUPLICATE Zotero item when adding a paper: the RemNote-side gates only see
- * the docs Zotero/Items has.
+ * DOI match (`itemDoi`; trashed items ignored). Used to avoid creating a DUPLICATE Zotero item when adding a
+ * paper: the RemNote-side gates only see the docs Zotero/Items has.
  *
  * Zotero's quick search never looks in the DOI field — not even with qmode=everything, which adds
- * only attachments' full text (verified 2026-11-05: an item's exact DOI found nothing). Until then this
- * searched the DOI alone, so it found almost nothing and an Add could duplicate an item already in
- * Zotero. It now searches by the paper's title words (six, then three), and keeps the DOI search as a
- * last try for items whose PDF's indexed text carries the DOI. `keys` names items to look at whatever their
- * title: those of the pages whose DOI RemNote didn't give (R-069).
+ * only attachments' full text (verified 2026-11-05: an item's exact DOI found nothing). So it goes two ways:
+ *  - by words: the title's (six, then three), author and year, and the DOI for items whose PDF's indexed text
+ *    carries it. All of a search's hits are looked at, not only the first page (review F19);
+ *  - by key: `keys`, and with `hasPage` every paper of the library that has no page yet. Those with a page are
+ *    known by the page's DOI, so together that is the whole library, however a title is written.
  *
  * Null means Zotero answered and has no such item. THROWS when a request failed and the others didn't find
  * it: the paper may be there all the same (until 2026-12-23 that counted as "not in Zotero").
@@ -1102,36 +1183,56 @@ export async function findZoteroItemByDoi(
   doi: string,
   log?: SyncLog,
   title?: string,
-  keys: string[] = []
+  also: AlsoLookBy = {}
 ): Promise<ZoteroItem | null> {
   const clean = normalizeDoi(doi);
   if (!clean) return null;
   const { userId, headers } = await readZoteroCreds(plugin, log);
   const base = `${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}/items`;
-  const searches: string[] = [];
-  for (const words of [titleSearchWords(title ?? '', 6), titleSearchWords(title ?? '', 3)]) {
-    const url = `${base}?q=${encodeURIComponent(words)}&limit=50`;
-    if (words && !searches.includes(url)) searches.push(url);
-  }
-  searches.push(`${base}?q=${encodeURIComponent(clean)}&qmode=everything&limit=50`);
-  const known = keys.filter(Boolean);
-  for (let i = 0; i < known.length; i += 50) searches.push(`${base}?itemKey=${known.slice(i, i + 50).join(',')}&limit=50`);
+  const isIt = (it: ZoteroItem) => !it.data?.deleted && normalizeDoi(itemDoi(it.data)) === clean;
   let failure = '';
-  for (const url of searches) {
+  const ask = async <B>(query: string): Promise<B | undefined> => {
     try {
-      const res = await zoteroFetch(url, { headers });
-      if (!res.ok) {
-        failure = `Zotero answered HTTP ${res.status}`;
-        continue;
-      }
-      for (const it of (await res.json()) as ZoteroItem[]) {
-        if (it.data?.deleted) continue;
-        if (normalizeDoi(it.data?.DOI) === clean || normalizeDoi(parseDoiFromExtra(it.data?.extra)) === clean) return it;
-      }
+      const res = await zoteroFetch(`${base}${query}`, { headers });
+      if (res.ok) return (await res.json()) as B;
+      failure = `Zotero answered HTTP ${res.status}`;
     } catch (err) {
       failure = `Zotero didn't answer: ${err instanceof Error ? err.message : String(err)}`;
     }
-  }
+    return undefined;
+  };
+
+  const byWords = async (): Promise<ZoteroItem | undefined> => {
+    const words = [titleSearchWords(title ?? '', 6), titleSearchWords(title ?? '', 3), also.authorYear ?? ''];
+    const searches = [...new Set(words)].filter(Boolean).map((w) => `q=${encodeURIComponent(w)}`);
+    for (const search of [...searches, `q=${encodeURIComponent(clean)}&qmode=everything`]) {
+      for (let start = 0; start < SEARCH_HITS_MAX; start += PAGE_LIMIT) {
+        const hits = await ask<ZoteroItem[]>(`?${search}&limit=${PAGE_LIMIT}&start=${start}`);
+        const found = hits?.find(isIt);
+        if (found) return found;
+        if (!hits || hits.length < PAGE_LIMIT) break;
+      }
+    }
+    return undefined;
+  };
+  const byKeys = async (): Promise<ZoteroItem | undefined> => {
+    const keys = new Set((also.keys ?? []).filter(Boolean));
+    if (also.hasPage) {
+      const all = Object.keys((await ask<Record<string, number>>('/top?format=versions')) ?? {});
+      const without = all.filter((key) => !also.hasPage?.(key));
+      if (without.length <= WITHOUT_PAGE_MAX) without.forEach((key) => keys.add(key));
+      else log?.log('apply', `${without.length} Zotero papers have no page yet: looked for by title and author only.`);
+    }
+    for (let i = 0; i < keys.size; i += KEYS_PER_REQUEST) {
+      const some = [...keys].slice(i, i + KEYS_PER_REQUEST).join(',');
+      const found = (await ask<ZoteroItem[]>(`?itemKey=${some}&limit=${KEYS_PER_REQUEST}`))?.find(isIt);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const [named, listed] = await Promise.all([byWords(), byKeys()]);
+  const found = named ?? listed;
+  if (found) return found;
   if (!failure) return null;
   log?.log('apply', `Looking for DOI ${clean} in Zotero failed: ${failure}.`);
   throw new Error(failure);
@@ -1195,8 +1296,10 @@ export interface NormalizedMeta {
   /** Bare DOI (e.g. `10.1088/1361-6641/ae6942`), '' if none. */
   doi: string;
   /** Date parts: [year] | [year, month] | [year, month, day], from Zotero's normalized
-   *  `meta.parsedDate` (ISO, zero-padded). Rendered as the nested Zotero/Dates reference path. [] if none. */
+   *  `meta.parsedDate` (ISO, zero-padded). Rendered as the nested Zotero/Dates Published path. [] if none. */
   dateParts: string[];
+  /** When the item was added to Zotero (UTC), '' if unknown. Its `dayParts` are the Zotero/Dates Added path. */
+  dateAdded: string;
   collectionKeys: string[];
   /** Zotero abstractNote, '' if none. Written to the doc BODY once on create/adopt (not a slot). */
   abstract: string;
@@ -1233,6 +1336,24 @@ export function parseDateParts(parsedDate?: string, rawDate?: string): string[] 
   return y ? [y[0]] : [];
 }
 
+/** The day of a timestamp on this device's clock, as the Zotero app shows it: [year, month, day]; [] for none. */
+export function dayParts(timestamp: string): string[] {
+  const t = new Date(timestamp);
+  if (Number.isNaN(t.getTime())) return [];
+  return [t.getFullYear(), t.getMonth() + 1, t.getDate()].map((n) => String(n).padStart(2, '0'));
+}
+
+/**
+ * Whether `day` ("2024-05-03") is the timestamp's day SOMEWHERE on Earth (UTC−12 to UTC+14, at most three
+ * days). A Date Added written in one time zone stays right in the next, instead of the whole library being
+ * offered for a rewrite when the user travels; a date that really changed (Zotero gives merged duplicates the
+ * earliest one) does not pass.
+ */
+export function isDayOf(day: string, timestamp: string): boolean {
+  const t = Date.parse(timestamp);
+  return !Number.isNaN(t) && [-12, 0, 14].some((h) => new Date(t + h * 3_600_000).toISOString().slice(0, 10) === day);
+}
+
 /**
  * "Publication" for ANY item type: prefer the most specific container title, fall back to publisher.
  * journalArticle keeps publicationTitle and book keeps publisher (no earlier field matches), while
@@ -1264,15 +1385,20 @@ function containerTitle(data: ZoteroItem['data']): string {
 /**
  * Many item types (book/report/thesis/dataset/preprint) store their DOI in the free-text `extra`
  * field as a `DOI: 10.x/…` line rather than in `data.DOI`. Pull it out so those items still get a
- * clickable DOI + the citations/related/scite pipeline. Strips a leading doi.org URL if present.
- * (Exported for the citations-bar debug popup, which asks Zotero for the item's DOI.)
+ * clickable DOI + the citations/related/scite pipeline.
  */
-export function parseDoiFromExtra(extra?: string): string {
+function parseDoiFromExtra(extra?: string): string {
   if (!extra) return '';
   const m = extra.match(/^\s*DOI:\s*(\S+)/im);
-  if (!m) return '';
-  return m[1].replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').replace(/[.,;]+$/, '').trim();
+  return m ? bareDoi(m[1].replace(/[.,;]+$/, '')) : '';
 }
+
+/**
+ * An item's DOI, '' if none: its DOI field, whose value some write as an address ("https://doi.org/10.…"), or, only
+ * when that is empty, the "DOI:" line in Extra. One rule everywhere, so that a paper whose Extra names ANOTHER
+ * paper's DOI is never taken for that one (review F21).
+ */
+export const itemDoi = (data?: { DOI?: string; extra?: string }): string => bareDoi(data?.DOI) || parseDoiFromExtra(data?.extra);
 
 /** Pure: map a Zotero item to its normalized metadata. No awaits, no plugin access. */
 export function extractMetadata(item: ZoteroItem, ctx: MetaContext): NormalizedMeta {
@@ -1286,7 +1412,7 @@ export function extractMetadata(item: ZoteroItem, ctx: MetaContext): NormalizedM
       return { name: last && first ? `${last}, ${first}` : last || first, role };
     })
     .filter((a) => a.name.length > 0);
-  const doi = (data.DOI?.trim() || parseDoiFromExtra(data.extra) || '').trim();
+  const doi = itemDoi(data);
   const url = data.url?.trim() ?? '';
   // Leave Link(s) EMPTY when the URL is just the DOI's own doi.org link. Two reasons, both about
   // the DOI slot: (1) it already renders that exact clickable link, so a Link(s) duplicate is
@@ -1295,11 +1421,7 @@ export function extractMetadata(item: ZoteroItem, ctx: MetaContext): NormalizedM
   // that bare-DOI text against the full doi.org URL and mismatches FOREVER (a phantom "link"
   // update). (Extends the 2026-06-12 "no doi.org fallback" fix — which only covered items with NO
   // URL — to items whose actual Zotero URL IS the doi.org link.)
-  const urlIsDoiLink =
-    !!doi &&
-    /^https?:\/\/(dx\.)?doi\.org\//i.test(url) &&
-    url.replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').replace(/\/+$/, '').toLowerCase() ===
-      doi.toLowerCase();
+  const urlIsDoiLink = !!doi && bareDoi(url) !== url && normalizeDoi(url) === normalizeDoi(doi);
   return {
     title: (data.title ?? '').trim(),
     typeLabel: ctx.typeLabel(data.itemType),
@@ -1308,6 +1430,7 @@ export function extractMetadata(item: ZoteroItem, ctx: MetaContext): NormalizedM
     link: urlIsDoiLink ? '' : url,
     doi,
     dateParts: parseDateParts(item.meta?.parsedDate, data.date),
+    dateAdded: (data.dateAdded ?? '').trim(),
     collectionKeys: data.collections ?? [],
     abstract: (data.abstractNote ?? '').trim(),
   };

@@ -45,7 +45,7 @@ import {
 import { forgetLibrary, isComplete, type Library, normalizeDoi, noteAdded, paperDoi, readLibrary } from '../lib/library';
 import { safeRichTextToString } from '../lib/notes';
 import { addRelatedItem, buildSyncContext, type SyncContext, syncSingleItem } from '../lib/sync';
-import { fetchItemByKey } from '../lib/zoteroApi';
+import { fetchCollections, fetchItemByKey, type ZoteroCollection } from '../lib/zoteroApi';
 import {
   doisByPriority,
   encodeDoiPath,
@@ -104,6 +104,9 @@ const REFRESH_ANSWER_MS = 60_000;
 
 /** How often the menu checks which page it is on. */
 const PAGE_CHECK_MS = 500;
+/** How long RemNote can go on naming the page before, after putting another one there (0.1–0.75 s measured). */
+const SWAP_LAG_MS = 900;
+const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, Math.max(0, ms)));
 /** When RemNote doesn't give the page, its DOI or the whole library: the waits before asking again. */
 const RETRY_MS = [1_000, 3_000, 10_000, 30_000];
 
@@ -331,14 +334,12 @@ interface CollOption {
 
 /** Flatten Zotero's collections into full-path options, sorted by path (for the Add-to-collection
  *  picker). Cycle-guarded. */
-function buildCollectionPaths(
-  collections: { key: string; name: string; parentKey: string | null }[]
-): CollOption[] {
+function buildCollectionPaths(collections: ZoteroCollection[]): CollOption[] {
   const byKey = new Map(collections.map((c) => [c.key, c]));
-  const pathOf = (c: { key: string; name: string; parentKey: string | null }): string => {
+  const pathOf = (c: ZoteroCollection): string => {
     const parts: string[] = [];
     const seen = new Set<string>();
-    let cur: { key: string; name: string; parentKey: string | null } | undefined = c;
+    let cur: ZoteroCollection | undefined = c;
     while (cur && !seen.has(cur.key)) {
       seen.add(cur.key);
       parts.unshift(cur.name);
@@ -346,7 +347,10 @@ function buildCollectionPaths(
     }
     return parts.join(' / ');
   };
-  return collections.map((c) => ({ key: c.key, path: pathOf(c) })).sort((a, b) => a.path.localeCompare(b.path));
+  return collections
+    .filter((c) => !c.trashed)
+    .map((c) => ({ key: c.key, path: pathOf(c) }))
+    .sort((a, b) => a.path.localeCompare(b.path));
 }
 
 /** Inline collection picker (clip-safe — grows the iframe rather than overlaying). Lists every
@@ -1021,13 +1025,10 @@ function ItemMenu() {
   const [libraryWids, setLibraryWids] = useState<LibraryWids | null>(null);
   // Bumped to read the page again (see "Which page this is" below).
   const [pageTick, setPageTick] = useState(0);
-  // Cached SyncContext + the current item's Zotero collection keys (resolved once each).
-  const ctxRef = useRef<SyncContext | null>(null);
-  const hostColRef = useRef<{ key: string; cols: string[] } | null>(null);
   // Synchronous in-flight guard (React `adding` state lags a click by a render — a fast double-click
   // or Add-then-Bulk could otherwise create duplicate Zotero items). This is the load-bearing guard.
   const addingRef = useRef<Set<string>>(new Set());
-  // In-flight guard for the one-time collection-list load (React `colls` lags a click by a render).
+  // In-flight guard for the collection-list load (React `colls` lags a click by a render).
   const collsLoadingRef = useRef(false);
 
   const tracked = useTrackerPlugin<ItemData | NothingShown | null>(async (rp) => {
@@ -1108,12 +1109,23 @@ function ItemMenu() {
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageId, plugin]);
-  // Before anything is written for the paper shown: is it still the one on the page?
-  const stillHere = async (): Promise<boolean> => {
-    const now = await pageNow();
-    if (!now || now === pageId) return true;
-    setPageTick((t) => t + 1);
-    await plugin.app.toast('Another paper took this place, so nothing was done. Press again once the menu shows it.');
+  // Before anything is written for the paper shown: is it still the one on the page? Not asked before SWAP_LAG_MS
+  // after the click, since RemNote goes on naming the page before for a while; one it doesn't name doesn't count
+  // (review F22).
+  const stillHere = async (clickedAt: number): Promise<boolean> => {
+    await pause(clickedAt + SWAP_LAG_MS - Date.now());
+    let now = await pageNow();
+    if (!now) {
+      await pause(300);
+      now = await pageNow();
+    }
+    if (now === pageId) return true;
+    if (now) setPageTick((t) => t + 1);
+    await plugin.app.toast(
+      now
+        ? 'Another paper took this place, so nothing was done. Press again once the menu shows it.'
+        : "RemNote didn't say which page this is just now, so nothing was done. Try again in a moment."
+    );
     return false;
   };
   // RemNote didn't give the page or its DOI (it may have only just started): ask again a few times. A try
@@ -1527,13 +1539,13 @@ function ItemMenu() {
     }
     setSyncing(true);
     try {
-      if (!(await stillHere())) return;
+      const [here, ctx] = await Promise.all([stillHere(Date.now()), buildSyncContext(plugin)]);
+      if (!here) return;
       const rem = await plugin.rem.findOne(data.documentId);
       if (!rem) {
         await plugin.app.toast('Could not find this document to sync.');
         return;
       }
-      const ctx = await buildSyncContext(plugin);
       const result = await syncSingleItem(plugin, rem, ctx);
       await plugin.app.toast(result.message);
       // Nudge the tracker (session reads are reactive) so the "Sync · <date>" label refreshes.
@@ -1558,31 +1570,18 @@ function ItemMenu() {
     ? 'Syncing this item with Zotero…'
     : `${
         data.lastSyncedAt ? `Last synced ${new Date(Number(data.lastSyncedAt)).toLocaleString()}` : 'Never synced'
-      }. Click to pull metadata from Zotero and push your Status/Rating/Tags back.`;
+      }. Click to pull metadata from Zotero and push your Status, Rating, Tags and notes back.`;
 
-  // Build the SyncContext for Add once per frame (item types + collections rarely change). Its Incremental
-  // setup is worked out again for every action, though: this frame outlives a change of the "Make new
-  // items Incremental" setting, and Incremental Everything starting or stopping (review of R-059).
-  const getCtx = async (): Promise<SyncContext> => {
-    if (!ctxRef.current) ctxRef.current = await buildSyncContext(plugin);
-    ctxRef.current.incSetup = undefined;
-    return ctxRef.current;
-  };
-
-  // The current item's Zotero collection keys, so added papers join the SAME collection(s). Resolved
-  // once per host item from the host Zotero item; any failure falls back to no collection.
-  const getHostCollectionKeys = async (): Promise<string[]> => {
-    if (!data.zoteroKey) return [];
-    if (hostColRef.current?.key === data.zoteroKey) return hostColRef.current.cols;
-    let cols: string[] = [];
+  // The current item's Zotero collection keys, so added papers join the SAME collection(s). Asked for each Add:
+  // the paper may have been moved since the menu opened (review F23). If they can't be had, `note` says so.
+  const getHostCollectionKeys = async (): Promise<{ keys: string[]; note: string }> => {
+    if (!data.zoteroKey) return { keys: [], note: '' };
     try {
-      const host = await fetchItemByKey(plugin, data.zoteroKey);
-      cols = host?.data.collections ?? [];
-    } catch {
-      cols = [];
+      return { keys: (await fetchItemByKey(plugin, data.zoteroKey))?.data.collections ?? [], note: '' };
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      return { keys: [], note: ` Not filed in a collection: this page's own couldn't be read (${why}).` };
     }
-    hostColRef.current = { key: data.zoteroKey, cols };
-    return cols;
   };
 
   const toggleSelect = (key: string): void =>
@@ -1603,12 +1602,17 @@ function ItemMenu() {
     setPage(1);
   };
 
+  /** Where an added paper is filed, and what to say about it; null: nothing is to be added after all. */
+  type Filing = { keys: string[]; note: string } | null;
+
   // Add one paper to Zotero + RemNote — unless it has a page already; its row then turns "✓ In library".
-  // Returns the result, for the caller to toast; null when the row is being added already. Never throws.
+  // Returns the result, for the caller to toast; null when the row is being added already, or `getFiling` said no.
+  // Never throws. The row reads "Adding…" from the click on. `getCtx` builds a context for this click: this frame
+  // can be open for hours, in which collections, lookup documents and settings change (review F23).
   const addOne = async (
     paper: RelatedPaper,
-    ctx: SyncContext,
-    collectionKeys: string[]
+    getFiling: () => Promise<Filing>,
+    getCtx: () => Promise<SyncContext> = () => buildSyncContext(plugin)
   ): Promise<{ ok: boolean; had?: boolean; message: string } | null> => {
     const k = rowKey(paper);
     // Synchronous re-entrancy guard (closes the double-click / Add-then-Bulk window before any await).
@@ -1624,7 +1628,9 @@ function ItemMenu() {
       });
     sayWhy();
     try {
-      const res = await addRelatedItem(plugin, paper, ctx, { collectionKeys });
+      const filing = await getFiling();
+      if (!filing) return null;
+      const res = await addRelatedItem(plugin, paper, await getCtx(), { collectionKeys: filing.keys });
       if (!res.ok) sayWhy(res.message);
       await rereadLibrary();
       if (res.ok) {
@@ -1634,10 +1640,11 @@ function ItemMenu() {
           return n;
         });
       }
-      return { ok: res.ok, had: res.outcome === 'existing-doc', message: res.message };
+      const had = res.outcome === 'existing-doc';
+      return { ok: res.ok, had, message: res.message + (res.ok && !had ? filing.note : '') };
     } catch (err) {
-      // addRelatedItem returns {ok:false} for normal failures; a throw is unexpected (e.g. bad
-      // creds, already toasted by a lower layer).
+      // addRelatedItem returns {ok:false} for normal failures. What throws: missing credentials (already
+      // toasted by a lower layer), or a plugin that needs a reload.
       console.error('Remzot add-related failed:', err);
       const toasted = (err as { toasted?: boolean } | null)?.toasted;
       const why = `Add failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -1660,10 +1667,10 @@ function ItemMenu() {
       await plugin.app.toast("This paper has no DOI — can't add it automatically.");
       return;
     }
-    if (!(await stillHere())) return;
-    const ctx = await getCtx();
-    const collectionKeys = await getHostCollectionKeys();
-    const res = await addOne(paper, ctx, collectionKeys);
+    const res = await addOne(paper, async () => {
+      const [here, host] = await Promise.all([stillHere(Date.now()), getHostCollectionKeys()]);
+      return here ? host : null;
+    });
     if (res?.message) await plugin.app.toast(res.message);
   };
 
@@ -1680,15 +1687,18 @@ function ItemMenu() {
     }
     setBulkBusy(true);
     try {
-      if (!(await stillHere())) return;
-      const ctx = await getCtx();
-      const keys = collectionKeys ?? (await getHostCollectionKeys());
+      const [here, host] = await Promise.all([
+        stillHere(Date.now()),
+        collectionKeys ? { keys: collectionKeys, note: '' } : getHostCollectionKeys(),
+      ]);
+      if (!here) return;
+      let ctx: Promise<SyncContext> | undefined; // one for them all
       let ok = 0;
       let had = 0;
       const failures: string[] = [];
       // Sequential — be polite to Citoid/Zotero and give per-row ✓/Adding… feedback.
       for (const paper of targets) {
-        const res = await addOne(paper, ctx, keys);
+        const res = await addOne(paper, async () => ({ keys: host.keys, note: '' }), () => (ctx ??= buildSyncContext(plugin)));
         if (!res) continue; // its own ＋Add is at work on it
         if (res.had) had += 1;
         else if (res.ok) ok += 1;
@@ -1698,6 +1708,7 @@ function ItemMenu() {
       const why = failures.find(Boolean); // '' = toasted already
       await plugin.app.toast(
         `Bulk add: ${ok} added${had ? `, ${had} already in your library${unfiled}` : ''}${failures.length ? `, ${failures.length} failed` : ''}.` +
+          (ok ? host.note : '') +
           (why ? ` ${failures.length > 1 ? 'The first: ' : ''}${why}` : '')
       );
     } finally {
@@ -1706,17 +1717,17 @@ function ItemMenu() {
   };
   const onBulkAdd = (): Promise<void> => runBulkAdd();
 
-  // Load the full-path collection list (once) for the Add-to-collection picker.
-  const ensureColls = async (): Promise<void> => {
-    if (colls || collsLoadingRef.current) return;
+  // Load the full-path collection list for the Add-to-collection picker: each time it opens, since collections
+  // change; the last list shows meanwhile.
+  const loadColls = async (): Promise<void> => {
+    if (collsLoadingRef.current) return;
     collsLoadingRef.current = true;
     setCollsError(false);
     try {
-      const ctx = await getCtx();
-      setColls(buildCollectionPaths(ctx.collections));
+      setColls(buildCollectionPaths(await fetchCollections(plugin)));
     } catch {
-      // Leave `colls` null (NOT []) so the next picker open retries the load, and flag the error so
-      // the picker shows a retry hint instead of a permanent "No collections".
+      // Without a list (`colls` null, NOT []) the picker shows a retry hint instead of a permanent "No
+      // collections"; an earlier list stays.
       setCollsError(true);
     } finally {
       collsLoadingRef.current = false;
@@ -1726,7 +1737,7 @@ function ItemMenu() {
   // Toggle the collection picker for a row (its rowKey) or for bulk ('bulk'); load collections lazily.
   const onTogglePicker = (key: string): void => {
     setPickerFor((p) => (p === key ? null : key));
-    if (!colls) void ensureColls();
+    if (pickerFor !== key) void loadColls();
   };
 
   // The user picked a collection (or "No collection" → null) from the open picker; run the add.
@@ -1740,9 +1751,8 @@ function ItemMenu() {
       return;
     }
     const paper = baseList.find((p) => rowKey(p) === target);
-    if (!paper || !(await stillHere())) return;
-    const ctx = await getCtx();
-    const res = await addOne(paper, ctx, collectionKeys);
+    if (!paper) return;
+    const res = await addOne(paper, async () => ((await stillHere(Date.now())) ? { keys: collectionKeys, note: '' } : null));
     const note = res?.had && collectionKey ? ' It was not filed in the collection you picked.' : '';
     if (res?.message) await plugin.app.toast(res.message + note);
   };

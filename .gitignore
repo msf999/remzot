@@ -24,3 +24,5 @@ PluginZip.zip
 scripts/
 TESTPLAN.md
 TESTRESULTS.md
+# Prompts to the remote review sessions, and what comes back (see CLAUDE.md) — kept local: this repository is public.
+cloud-sessions/

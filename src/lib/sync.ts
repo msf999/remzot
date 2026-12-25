@@ -2,8 +2,10 @@
 import type { PluginRem, RNPlugin, RichTextInterface } from '@remnote/plugin-sdk';
 import {
   DEFAULT_STATUS,
+  fieldLabel,
   HIERARCHY,
   IE,
+  OLD_DOC_NAMES,
   SETTINGS,
   SLOTS,
   STORAGE,
@@ -15,6 +17,7 @@ import {
   createChildNote,
   createChildNotes,
   createZoteroItems,
+  dayParts,
   displayName,
   extractMetadata,
   fetchCitoidItem,
@@ -24,6 +27,9 @@ import {
   fetchItemChildNotes,
   fetchItemTypeLabels,
   findZoteroItemByDoi,
+  isDayOf,
+  itemDoi,
+  type CitoidItem,
   type MetaContext,
   type NormalizedMeta,
   parseDateParts,
@@ -31,6 +37,8 @@ import {
   pushItemTags,
   pushNoteHtml,
   type NoteCreateResult,
+  readZoteroCreds,
+  topItemKeys,
   trashZoteroItem,
   ZOTERO_WRITE_BATCH,
   zoteroThrottleReport,
@@ -40,30 +48,54 @@ import {
 } from './zoteroApi';
 import {
   type AliasResolver,
+  aMomentLater,
   type BuiltNote,
   buildNote,
   collectBody,
   deletedRefText,
   extractNoteHash,
   hashNoteSource,
+  isBlankLine,
   isSearchPortal,
   type NoteLine,
   type NoteSource,
+  noteSourcePage,
   remnoteDeepLink,
   renderMarkdown,
   safeRichTextToString,
+  wholeRichText,
 } from './notes';
 import type { SyncLog } from './log';
-import { findItemsParent, normalizeDoi, noteAdded, readLibrary, textOf } from './library';
+import { onlyOnce } from './lock';
+import { byAge, doiUrl, findItemsDocs, findRoot, normalizeDoi, noteAdded, readLibrary, textOf } from './library';
 
 /** RemNote's Link powerup (`BuiltInPowerupCodes.Link`): an inline web link names a rem carrying it, with the address in its URL slot. */
 const LINK_POWERUP = 'b';
+/** Its File powerup (`BuiltInPowerupCodes.UploadedFile`): what `createLinkRem` makes of an address ending in .pdf. */
+const FILE_POWERUP = 'f';
 
 /** Cap on how many individual rows each per-item enumeration writes to the log. */
 const LOG_LIST_CAP = 200;
 
 /** Cap on how many to-delete children get the (more expensive) per-rem diagnostic line. */
 const DELETE_DIAG_CAP = 50;
+
+/** How often, and how long apart, a preview of a library synced before asks for its Items: RemNote's first seconds. */
+const ITEMS_TRIES = 10;
+const ITEMS_WAIT_MS = 500;
+
+/**
+ * Deletions guard: when at least this many pages have a key, and this share of the keys isn't in Zotero, the
+ * library was changed or the list is wrong, rather than the papers deleted.
+ */
+const MASS_MISSING_MIN = 20;
+const MASS_MISSING_SHARE = 0.5;
+
+/**
+ * The fields every preview compares, also when the paper's version is the one Remzot stored. Any other change that
+ * isn't written keeps the version at 0, so that the next preview compares the paper again (review F17).
+ */
+const ALWAYS_COMPARED: ReadonlySet<UpdatableField> = new Set<UpdatableField>(['name', 'year', 'dateAdded', 'collections', 'status']);
 
 /**
  * Notes guard (R-034). RemNote intermittently answers NOTHING when a linked rem is looked up by id
@@ -125,6 +157,11 @@ export interface DeleteEntry {
   name: string;
   reason: DeleteReason;
   rem: PluginRem;
+  /** The Zotero key it had at the preview ('' for none), and what it held (`contentMark`): Apply deletes that page, or none. */
+  key: string;
+  mark: string;
+  /** For a duplicate: the page that is kept. */
+  keptId?: string;
 }
 
 /** An existing Remnote document that already matches a live Zotero item (no action needed). */
@@ -180,6 +217,8 @@ export interface PushEntry {
   withoutFill?: string[];
   /** The last-sync time this paper was judged against; kept for it if the push isn't sent (`pushRecheck`). */
   baseline: number;
+  /** How many references in Rating or Tags RemNote couldn't read: the push goes without what they stand for. */
+  unread?: number;
 }
 
 /**
@@ -234,15 +273,20 @@ export interface NotePushEntry {
 /**
  * A built note plus what could not be read for it (see `buildNoteForDoc`): `unresolved` counts body
  * links whose target could not be read AND bullets RemNote did not hand over (`missingBullets` of them),
- * with their ids. And `legacyHashes` — the hashes the same content had in the formats Remzot wrote
- * before, newest first, leaving out `hash` itself. Meaningful on the cheap pass, the one whose hash is
- * compared.
+ * with their ids, and one more when the rich pass read other texts than the cheap one (`differs`). And
+ * `legacyHashes` — the hashes the same content had in the formats Remzot wrote before, newest first,
+ * leaving out `hash` itself. Meaningful on the cheap pass, the one whose hash is compared.
  */
 export type NoteBuild = BuiltNote & {
   unresolved: number;
   unresolvedIds: string[];
   missingBullets: number;
+  differs: boolean;
   legacyHashes: string[];
+  /** A hash of every text that was read, in order; the same in both passes unless one of them missed something. */
+  read: string;
+  /** Rich pass: the lines that belong to pages inside this one, which the note leaves out. */
+  nestedLines: number;
 };
 
 /** Why a doc has no note to push: no body of the user's, or only the abstract Remzot wrote. */
@@ -269,8 +313,19 @@ export interface NoteTrashEntry {
   preview: string;
 }
 
+/** A lookup document still under the name an earlier version gave it (R-071). */
+export interface DocRename {
+  /** Stable id (`rn:<remId>`). */
+  id: string;
+  rem: PluginRem;
+  from: string;
+  to: string;
+}
+
 /** The full set of changes a sync would make. */
 export interface SyncPlan {
+  /** Lookup documents to rename (`Dates` → `Dates Published`): once per library, ids `rn:<remId>`. */
+  toRenameDocs: DocRename[];
   /** Same-name duplicate lookup rems to fold into the oldest copy (opt-out rows, ids `ld:<remId>`). */
   toFoldDuplicates: LookupDuplicate[];
   toCreate: CreateEntry[];
@@ -294,16 +349,27 @@ export interface SyncPlan {
   /** True when the Zotero fetch came back empty, so deletions are suppressed for safety. */
   emptyLibrarySkippedDeletes: boolean;
   /**
-   * True when the fetch looks INCOMPLETE (fewer items than Zotero's Total-Results, or a suspicious
-   * mass of keyed docs gone missing) — the `missing-from-zotero` deletions are suppressed so a
-   * truncated/throttled fetch can't falsely wipe real docs. (no-key / duplicate-key deletes still run.)
+   * True when the fetch looks INCOMPLETE (fewer items than Zotero's Total-Results, or, without a total, a
+   * suspicious mass of keyed docs gone missing) — the deletions it can't vouch for are suppressed, so a
+   * truncated/throttled fetch can't falsely wipe real docs: a page whose paper is missing, and one without a key,
+   * whose paper may be among those that didn't come (review F7). Only duplicate-key deletes still run.
    */
   partialFetchSkippedDeletes: boolean;
   /**
-   * Docs whose note WOULD change but could not be read completely — a linked rem came back empty —
-   * so no note was staged for them this run (R-034).
+   * Why this run's creations, matches and deletions (but duplicates) start unticked, in words; absent when nothing
+   * is odd: another library in the settings, most of the papers gone, or no Items although this library was synced
+   * before (review F3, F6).
+   */
+  suspect?: string;
+  /** Pages left alone, and papers not created, because which belongs to which can't be told (review F2, F9). */
+  leftAlone: number;
+  /**
+   * Docs whose note WOULD change but could not be read completely — a linked rem came back empty — or
+   * could not be compared at all, so no note was staged for them this run (R-034).
    */
   notesHeldBack: number;
+  /** Docs whose note is longer than Zotero takes, so it isn't offered; the log names them. */
+  notesTooLong: number;
   /** True when this run's note pushes look untrustworthy (many held back, or a mass rewrite) — unticked by default. */
   notesSuspect: boolean;
   /**
@@ -311,6 +377,8 @@ export interface SyncPlan {
    * didn't come back, or one has two rows — so no tag push was staged for them this run (R-064).
    */
   tagPushesHeldBack: number;
+  /** Docs edited since the last sync that match Zotero but for a tag RemNote can't read: looked at again next run. */
+  tagsUnread: number;
   /**
    * Of `toPushTags`, those staged only because a Status, Rating or Tags row changed since the last sync —
    * the doc's own `updatedAt` didn't show it (R-065).
@@ -434,25 +502,22 @@ async function describeRem(plugin: RNPlugin, rem: PluginRem): Promise<string> {
   return bits.join(', ');
 }
 
-/** Find (or create) the `Zotero / Items` document hierarchy and return the `Items` Rem. */
+/** Find (or create) the `Zotero / Items` document hierarchy and return the `Items` Rem, the oldest if there are two. */
 export async function ensureItemsParent(plugin: RNPlugin): Promise<PluginRem> {
-  let root = await plugin.rem.findByName([HIERARCHY.root], null);
+  const [found] = await findItemsDocs(plugin);
+  if (found) return found;
+  let root = await findRoot(plugin);
   if (!root) {
     root = await plugin.rem.createRem();
     if (!root) throw new Error('Failed to create the Zotero root document.');
     await root.setText([HIERARCHY.root]);
     await root.setIsDocument(true);
   }
-
-  let items = await plugin.rem.findByName([HIERARCHY.items], root._id);
-  if (!items) {
-    items = await plugin.rem.createRem();
-    if (!items) throw new Error('Failed to create the Items document.');
-    await items.setText([HIERARCHY.items]);
-    await appendUnder(items, root);
-    await items.setIsDocument(true);
-  }
-
+  const items = await plugin.rem.createRem();
+  if (!items) throw new Error('Failed to create the Items document.');
+  await items.setText([HIERARCHY.items]);
+  await appendUnder(items, root);
+  await items.setIsDocument(true);
   return items;
 }
 
@@ -483,24 +548,27 @@ export interface SyncContext {
   /** Zotero collection key → its rem under Zotero/Collections. */
   collectionRemByKey: Map<string, PluginRem>;
   collectionsBuilt: boolean;
-  /** Rem id → resolved name, used by the diff to avoid re-resolving the same reference. */
+  /** Rem id → resolved name, used by the diff to avoid re-resolving the same reference; and the rem it is under. */
   refNameCache: Map<string, string>;
+  refParentCache: Map<string, string | null>;
   /** Epoch-ms of the last successful Apply (0 if never). Gates local-edit → Zotero push. */
   lastSyncAt: number;
+  /** The Zotero user whose library this run reads, and the one the pages here came from ('' if not noted yet). */
+  userId: string;
+  libraryId: string;
   /**
-   * Zotero item key → its existing child note, from ONE library-wide `itemType=note` sweep.
-   * Absent when the context was built without notes (e.g. the on-page menu, which fetches the
-   * single item's children instead of sweeping ~1500 notes).
+   * Zotero item key → the notes Remzot wrote on it (`ownNote` picks the page's), from ONE library-wide
+   * `itemType=note` sweep, and the library version that sweep shows. Absent when the context was built without
+   * notes (e.g. the on-page menu, which fetches the single item's children instead of sweeping ~1500 notes).
    */
-  notesByParent?: Map<string, ZoteroNote>;
+  notesByParent?: Map<string, ZoteroNote[]>;
+  notesVersion?: number;
   /** This knowledge base's id, for the RemNote deep link on a pushed note's first line. */
   kbId?: string;
   /**
    * Resolved Incremental-Everything setup for `makeIncremental`, worked out ONCE per run (the parent
    * lookup and slot checks must not repeat per created item). `undefined` = not resolved yet; `null` =
-   * resolved but unavailable (setting off, or IE not installed or not running). See `getIncSetup`. The
-   * on-page menu keeps one context for the life of its frame, so it clears this before every Add: a
-   * changed setting, or an IE started since, is then seen.
+   * resolved but unavailable (setting off, or IE not installed or not running). See `getIncSetup`.
    */
   incSetup?: IncSetup | null;
   /**
@@ -514,12 +582,20 @@ export interface SyncContext {
    */
   pushRecheck?: Map<string, number>;
   /**
-   * Filled by `computeSyncPlan`, read by `applySyncPlan`: papers whose tag push was held back this run, with
-   * the baseline they were judged against — kept in `STORAGE.pushRecheck` when the Apply ends.
+   * Filled by `computeSyncPlan`, read by `applySyncPlan`: papers whose tag push was held back this run, or
+   * goes without a tag RemNote couldn't read, with the baseline they were judged against — kept in
+   * `STORAGE.pushRecheck` when the Apply ends.
    */
   pushHeld?: Map<string, number>;
   /** What each reference in Status, Rating or Tags reads as, for this run (`readPushRef`). */
   pushRefCache?: Map<string, PushRef>;
+  /**
+   * Filled by `computeSyncPlan`, read by `applySyncPlan`: every page the preview saw in Items; those whose paper
+   * isn't in Zotero; and those with a change a later preview wouldn't look for by itself (`ALWAYS_COMPARED`).
+   */
+  seenPages?: Set<string>;
+  missingPages?: Set<string>;
+  openChanges?: Set<string>;
 }
 
 /**
@@ -536,12 +612,30 @@ interface IncSetup {
   rotation?: string;
 }
 
+/**
+ * The papers to look at again for the tag push (`STORAGE.pushRecheck`). Asked twice; then it throws, since the next
+ * Apply writes the list anew, and an unread one would be lost (review F16).
+ */
+async function readPushRecheck(plugin: RNPlugin): Promise<Map<string, number>> {
+  const read = () => plugin.storage.getSynced<Record<string, number>>(STORAGE.pushRecheck);
+  let stored: Record<string, number> | undefined;
+  try {
+    stored = await read();
+  } catch {
+    await new Promise<void>((r) => setTimeout(r, 200));
+    stored = await read();
+  }
+  return new Map(Object.entries(stored ?? {}).filter(([, at]) => typeof at === 'number' && at > 0));
+}
+
 /** Build a SyncContext: fetch the item-type labels and the collection list once. */
 export async function buildSyncContext(
   plugin: RNPlugin,
   log?: SyncLog,
   opts?: { withNotes?: boolean; signal?: AbortSignal }
 ): Promise<SyncContext> {
+  await registeredPowerup(plugin); // a plugin that needs a reload is told so before anything is read or written
+  const { userId } = await readZoteroCreds(plugin, log);
   const typeLabels = await fetchItemTypeLabels(plugin, log, opts?.signal);
   const collections = await fetchCollections(plugin, log, opts?.signal);
   const lastSyncAt = (await plugin.storage.getSynced<number>(STORAGE.lastSync)) ?? 0;
@@ -551,14 +645,9 @@ export async function buildSyncContext(
       ? `Last successful sync: ${new Date(lastSyncAt).toISOString()} — items edited in Remnote after this push their tags to Zotero.`
       : 'No prior sync recorded — local-edit detection (Remnote → Zotero) is skipped this run.'
   );
+  const libraryId = (await plugin.storage.getSynced<string>(STORAGE.library)) ?? '';
   // Papers whose tag push couldn't be judged or sent last time keep their older baseline (R-065 review).
-  const pushRecheck = new Map<string, number>();
-  try {
-    const stored = await plugin.storage.getSynced<Record<string, number>>(STORAGE.pushRecheck);
-    for (const [id, at] of Object.entries(stored ?? {})) if (typeof at === 'number' && at > 0) pushRecheck.set(id, at);
-  } catch (err) {
-    log?.log('fetch', `Could not read the papers to look at again for the tag push: ${errMsg(err)}.`);
-  }
+  const pushRecheck = await readPushRecheck(plugin);
   if (pushRecheck.size) log?.log('fetch', `${pushRecheck.size} paper(s) from earlier runs to look at again for the tag push.`);
   // The KB id is only needed for the deep link on a pushed note's first line.
   //
@@ -577,18 +666,19 @@ export async function buildSyncContext(
   if (!kbId) log?.log('notes', 'Could not resolve the knowledge-base id — note titles will not be linked.');
 
   // One sweep for every note in the library, so note detection costs no per-item requests.
-  let notesByParent: Map<string, ZoteroNote> | undefined;
+  let notesByParent: Map<string, ZoteroNote[]> | undefined;
+  let notesVersion: number | undefined;
   if (opts?.withNotes) {
     const all = await fetchAllNotes(plugin, log, undefined, opts?.signal);
+    notesVersion = all.version;
     notesByParent = new Map();
-    for (const n of all) {
-      if (!n.parentItem) continue;
-      // Only ever adopt a note WE wrote (it carries the marker); a hand-written Zotero note on
-      // the same item must never be overwritten by the push.
-      if (!extractNoteHash(n.note)) continue;
-      notesByParent.set(n.parentItem, n);
-    }
-    log?.log('notes', `${notesByParent.size} of ${all.length} note(s) carry a Remzot marker.`);
+    // Only a note WE wrote (it carries the marker); a hand-written Zotero note on the same item must
+    // never be overwritten by the push.
+    const marked = all.notes.filter((n) => n.parentItem && extractNoteHash(n.note));
+    for (const n of marked) notesByParent.set(n.parentItem!, [...(notesByParent.get(n.parentItem!) ?? []), n]);
+    log?.log('notes', `${marked.length} of ${all.notes.length} note(s) carry a Remzot marker.`);
+    const twice = [...notesByParent].filter(([, notes]) => notes.length > 1).map(([key]) => key);
+    if (twice.length) log?.log('notes', `${twice.length} item(s) have more than one: ${twice.slice(0, 10).join(', ')}${twice.length > 10 ? ', …' : ''}.`);
   }
 
   return {
@@ -602,11 +692,39 @@ export async function buildSyncContext(
     collectionRemByKey: new Map(),
     collectionsBuilt: false,
     refNameCache: new Map(),
+    refParentCache: new Map(),
     lastSyncAt,
+    userId,
+    libraryId,
     notesByParent,
+    notesVersion,
     kbId,
     pushRecheck,
   };
+}
+
+/** A rem by its id, asked for once more a moment later: now and then RemNote answers nothing for one that is there. */
+async function findRem(plugin: RNPlugin, id: string): Promise<PluginRem | undefined> {
+  const rem = await plugin.rem.findOne(id);
+  return rem || !(await aMomentLater(plugin, [id])) ? rem : plugin.rem.findOne(id);
+}
+
+/**
+ * The note Remzot keeps for a page, among its item's notes; undefined when there is none. An item can have two
+ * that Remzot wrote: merging two items in Zotero gives one of them both, and two devices can each have made one.
+ * A note that names another page which is still there is that page's, never this one's (review F10). Of the rest,
+ * the one that names this page counts first, then the one changed last.
+ */
+async function ownNote(plugin: RNPlugin, page: PluginRem, notes: ZoteroNote[] | undefined): Promise<ZoteroNote | undefined> {
+  const mine: { note: ZoteroNote; named: boolean }[] = [];
+  for (const note of notes ?? []) {
+    if (!extractNoteHash(note.note)) continue;
+    const from = noteSourcePage(note.note);
+    if (from && from !== page._id && (await findRem(plugin, from))) continue;
+    mine.push({ note, named: from === page._id });
+  }
+  mine.sort((a, b) => Number(b.named) - Number(a.named) || b.note.version - a.note.version || (a.note.key < b.note.key ? -1 : 1));
+  return mine[0]?.note;
 }
 
 /**
@@ -630,11 +748,26 @@ async function oldestChildByName(
       const n = (await remName(plugin, child)).trim();
       if (!n) continue;
       const cur = map.get(n);
-      if (!cur || child.createdAt < cur.createdAt) map.set(n, child);
+      if (!cur || byAge(child, cur) < 0) map.set(n, child);
     }
     ctx.childNameMaps.set(parent._id, map);
   }
-  return map.get(name.trim());
+  const found = map.get(name.trim());
+  if (found) return found;
+  // RemNote leaves out of a list any rem whose read failed: it is asked by name before a second one is made.
+  const named = await plugin.rem.findByName([name], parent._id);
+  if (named?.parent !== parent._id || (await remName(plugin, named)) !== name.trim() || (await isStructuralRem(named))) return undefined;
+  map.set(name.trim(), named);
+  return named;
+}
+
+/**
+ * Whether a document under the name an earlier version gave a lookup document is that one: a date document holds
+ * years. A page the user called "Dates" is theirs (review F5).
+ */
+async function isOldLookupDoc(plugin: RNPlugin, doc: PluginRem): Promise<boolean> {
+  for (const child of await doc.getChildrenRem()) if (DATE_PART[0].test((await textOf(plugin, child.text)).trim())) return true;
+  return false;
 }
 
 /** Record a child we just created so the cached name map stays accurate within the run. */
@@ -642,20 +775,22 @@ function registerChildName(ctx: SyncContext, parent: PluginRem, name: string, ch
   ctx.childNameMaps.get(parent._id)?.set(name.trim(), child);
 }
 
-/** Find-or-create a lookup document (Types/Authors/…) as a child of the Zotero root. Cached. */
+/**
+ * Find-or-create a lookup document (Types/Authors/…) as a child of the Zotero root. Cached. One a sync hasn't
+ * renamed yet is used under its old name — a second one beside it would split its entries (R-071).
+ */
 async function ensureLookupDoc(plugin: RNPlugin, ctx: SyncContext, docName: string): Promise<PluginRem> {
   const cacheKey = `doc ${docName}`;
   const cached = ctx.lookupCache.get(cacheKey);
   if (cached) return cached;
 
-  let root = await plugin.rem.findByName([HIERARCHY.root], null);
-  if (!root) {
-    root = await plugin.rem.createRem();
-    if (!root) throw new Error('Failed to create the Zotero root document.');
-    await root.setText([HIERARCHY.root]);
-    await root.setIsDocument(true);
-  }
+  // It is there: a page that needs a lookup document is in Items. If RemNote doesn't give it, one more is no help.
+  const root = await findRoot(plugin);
+  if (!root) throw new Error(`RemNote didn't give the "${HIERARCHY.root}" document just now. Try again in a moment.`);
   let doc = await oldestChildByName(plugin, ctx, root, docName);
+  const oldName = OLD_DOC_NAMES[docName];
+  const old = oldName ? await oldestChildByName(plugin, ctx, root, oldName) : undefined;
+  if (old && (!doc || byAge(old, doc) < 0) && (await isOldLookupDoc(plugin, old))) doc = old;
   if (!doc) {
     doc = await plugin.rem.createRem();
     if (!doc) throw new Error(`Failed to create the "${docName}" document.`);
@@ -730,18 +865,19 @@ async function ensureChildRem(
 }
 
 /**
- * Ensure the nested Zotero/Dates path for `parts` ([year] | [year,month] | [year,month,day]) — year
- * under the Dates doc, month under the year, day under the month — and return the rem for each level.
- * Like the Collections tree, but a single linear chain.
+ * Ensure the nested path for `parts` ([year] | [year,month] | [year,month,day]) under a date document
+ * (Dates Published or Dates Added) — the year under the document, month under the year, day under the
+ * month — and return the rem for each level. Like the Collections tree, but a single linear chain.
  */
 async function ensureDatePathRems(
   plugin: RNPlugin,
   ctx: SyncContext,
+  docName: string,
   parts: string[]
 ): Promise<PluginRem[]> {
-  const datesDoc = await ensureLookupDoc(plugin, ctx, HIERARCHY.dates);
+  if (parts.length === 0) return [];
   const rems: PluginRem[] = [];
-  let parent: PluginRem = datesDoc;
+  let parent: PluginRem = await ensureLookupDoc(plugin, ctx, docName);
   for (const part of parts) {
     const rem = await ensureChildRem(plugin, ctx, parent, part);
     rems.push(rem);
@@ -750,7 +886,7 @@ async function ensureDatePathRems(
   return rems;
 }
 
-/** Build the Date slot value: the date-path rems as references joined by "-" (e.g. ‹2026›-‹07›-‹01›). */
+/** Build a date slot's value: the date-path rems as references joined by "-" (e.g. ‹2026›-‹07›-‹01›). */
 async function buildDateRichText(plugin: RNPlugin, rems: PluginRem[]): Promise<RichTextInterface> {
   if (rems.length === 0) return [];
   let b = plugin.richText.rem(rems[0]._id);
@@ -837,9 +973,18 @@ function buildGroups<T extends { item: ZoteroItem }>(ctx: SyncContext, entries: 
   return top;
 }
 
+/** An item's collections that Zotero's collection list doesn't name: which path they have can't be told. */
+const unknownCollections = (ctx: SyncContext, meta: Pick<NormalizedMeta, 'collectionKeys'>): string[] =>
+  meta.collectionKeys.filter((key) => !ctx.collectionNameByKey.has(key));
+
+/** An item's collections as the property shows them: full paths, sorted, a space between two. */
+const collectionsText = (ctx: SyncContext, keys: string[]): string =>
+  keys.map((key) => collectionPath(ctx, key)).filter(Boolean).sort().join(' ');
+
 /**
  * Build the Collections slot value: each collection rendered as its full ancestry path of
- * references joined by "/" (e.g. ‹General›/‹Defects›), multiple collections one per line.
+ * references joined by "/" (e.g. ‹General›/‹Defects›), multiple collections with a space between them.
+ * Throws if one of them has no rem: an empty or shorter value would pass for the truth (review F1).
  */
 async function buildCollectionsRichText(
   plugin: RNPlugin,
@@ -853,13 +998,13 @@ async function buildCollectionsRichText(
     const pb = collectionPath(ctx, b);
     return pa < pb ? -1 : pa > pb ? 1 : 0;
   });
-  const paths = sortedKeys
-    .map((ck) =>
-      collectionAncestryKeys(ctx, ck)
-        .map((k) => ctx.collectionRemByKey.get(k))
-        .filter((r): r is PluginRem => !!r)
-    )
-    .filter((rems) => rems.length > 0);
+  const paths = sortedKeys.map((ck) =>
+    collectionAncestryKeys(ctx, ck).map((k) => {
+      const rem = ctx.collectionRemByKey.get(k);
+      if (!rem) throw new Error(`the collection "${ctx.collectionNameByKey.get(k)}" has no page in RemNote`);
+      return rem;
+    })
+  );
   if (paths.length === 0) return [];
 
   let b = plugin.richText.rem(paths[0][0]._id);
@@ -875,10 +1020,10 @@ async function buildCollectionsRichText(
 /**
  * Build the nested `Zotero/Collections` mirror once, populating `ctx.collectionRemByKey`.
  * Parents are created before children; orphaned parents (e.g. in a group library) attach at root.
+ * Counts as built only when it is: if a look-up fails halfway, the next paper tries again (review F1).
  */
 async function ensureCollectionsTree(plugin: RNPlugin, ctx: SyncContext, log?: SyncLog): Promise<void> {
   if (ctx.collectionsBuilt) return;
-  ctx.collectionsBuilt = true;
 
   const collectionsDoc = await ensureLookupDoc(plugin, ctx, HIERARCHY.collections);
   const byKey = new Map(ctx.collections.map((c) => [c.key, c]));
@@ -910,6 +1055,7 @@ async function ensureCollectionsTree(plugin: RNPlugin, ctx: SyncContext, log?: S
   };
 
   for (const c of ctx.collections) await ensureOne(c.key, new Set());
+  ctx.collectionsBuilt = true;
   log?.log('plan', `Collections tree ensured: ${ctx.collectionRemByKey.size}/${ctx.collections.length} mapped.`);
 }
 
@@ -1029,6 +1175,19 @@ export async function readUserSlots(plugin: RNPlugin, ctx: SyncContext, rem: Plu
     if (rows.length > 1) manyRows[slot] = rows.length;
     else if (rows.length === 1) values[slot] = rows[0].backText ?? [];
   }
+  // A row left out of both lists would pass for an empty property, and its edit for no edit (review F16).
+  // RemNote's own reader is asked about each: 0.1 ms apiece.
+  for (const slot of USER_SLOTS) {
+    if (values[slot] || manyRows[slot]) continue;
+    let theirs: unknown;
+    try {
+      theirs = await rem.getTagPropertyValue(ids[slot]);
+    } catch (err) {
+      return { ok: false, why: `its ${USER_SLOT_NAME[slot]} property could not be read (${errMsg(err)})` };
+    }
+    if (Array.isArray(theirs) && theirs.length)
+      return { ok: false, why: `RemNote's two reads of its ${USER_SLOT_NAME[slot]} property disagree` };
+  }
   return { ok: true, ids, values, manyRows, rowsUpdatedAt };
 }
 
@@ -1076,15 +1235,12 @@ async function readPushRef(
   if (!ctx.pushRefCache) ctx.pushRefCache = new Map();
   const hit = ctx.pushRefCache.get(el._id);
   if (hit) return hit;
-  let rem = await plugin.rem.findOne(el._id);
-  if (!rem) {
-    await new Promise<void>((r) => setTimeout(r, 200));
-    rem = await plugin.rem.findOne(el._id);
-  }
+  const rem = await findRem(plugin, el._id);
   if (!rem) return el.textOfDeletedRem ? { kind: 'deleted' } : { kind: 'unknown' };
-  const name = await remName(plugin, rem);
+  const name = (await wholeRichText(plugin, rem.text))?.trim();
   let out: PushRef;
-  if (name) out = { kind: 'name', name };
+  if (name === undefined) out = { kind: 'unknown' };
+  else if (name) out = { kind: 'name', name };
   else {
     const holdsRef = (Array.isArray(rem.text) ? rem.text : []).some(
       (x) => !!x && typeof x === 'object' && (x as { i?: string }).i === 'q'
@@ -1295,7 +1451,7 @@ export async function writeItemSlots(
       // A link rem (like the Link(s) slot) renders as a real clickable hyperlink. Its display
       // text is overridden to the BARE DOI so the property reads `10.x/...` (machine-readable
       // identity, used later to find related papers) but clicking it opens https://doi.org/<doi>.
-      const doiRem = await plugin.rem.createLinkRem(`https://doi.org/${meta.doi}`, false);
+      const doiRem = await plugin.rem.createLinkRem(doiUrl(meta.doi), false);
       if (doiRem) {
         await doiRem.setText([meta.doi]);
         await rem.setPowerupProperty(P, SLOTS.doi, await plugin.richText.rem(doiRem._id).value());
@@ -1304,18 +1460,19 @@ export async function writeItemSlots(
       }
     }
   }
-  if (want('year')) {
-    // "Date": the parsed date as a nested reference path Year-Month-Day under Zotero/Dates
-    // (e.g. ‹2026›-‹07›-‹01›), so each part links to every item from that year / month / day.
-    if (meta.dateParts.length === 0) {
-      await rem.setPowerupProperty(P, SLOTS.year, []);
-    } else {
-      const rems = await ensureDatePathRems(plugin, ctx, meta.dateParts);
-      await rem.setPowerupProperty(P, SLOTS.year, await buildDateRichText(plugin, rems));
-    }
-  }
+  // "Date" and "Date Added": a nested reference path Year-Month-Day (e.g. ‹2026›-‹07›-‹01›), each under its
+  // own document, so each part links to every item published, or added, in that year / month / day.
+  const writeDate = async (slot: string, docName: string, parts: string[]): Promise<void> => {
+    const rems = await ensureDatePathRems(plugin, ctx, docName, parts);
+    await rem.setPowerupProperty(P, slot, await buildDateRichText(plugin, rems));
+  };
+  if (want('year')) await writeDate(SLOTS.year, HIERARCHY.dates, meta.dateParts);
+  if (want('dateAdded')) await writeDate(SLOTS.dateAdded, HIERARCHY.datesAdded, dayParts(meta.dateAdded));
   if (want('collections')) {
-    if (meta.collectionKeys.length === 0) {
+    const unknown = unknownCollections(ctx, meta);
+    if (unknown.length) {
+      log?.log('apply', `  collections of ${meta.title || rem._id} not written — Zotero's list doesn't name ${unknown.join(', ')}.`);
+    } else if (meta.collectionKeys.length === 0) {
       await rem.setPowerupProperty(P, SLOTS.collections, []);
     } else {
       await ensureCollectionsTree(plugin, ctx, log);
@@ -1336,20 +1493,22 @@ export async function writeItemSlots(
 // ───────────────────────── Metadata: update detection (diff) ─────────────────────────
 
 /**
- * A reference's name, or `null` when its target can't be found right now. Found names are cached per
- * run; misses are not, so a later lookup can still succeed. A failing `findOne` throws through.
+ * A reference's name: `null` when its target can't be found right now, `undefined` when it is there but part of
+ * its name can't be read (`wholeRichText`). Only a whole name is cached for the run, so a later lookup can still
+ * succeed. A failing `findOne` throws through.
  */
-async function readRefName(plugin: RNPlugin, ctx: SyncContext, id: string): Promise<string | null> {
+async function readRefName(plugin: RNPlugin, ctx: SyncContext, id: string): Promise<string | null | undefined> {
   const cached = ctx.refNameCache.get(id);
   if (cached !== undefined) return cached;
   const r = await plugin.rem.findOne(id);
   if (!r) return null;
-  const name = await remName(plugin, r);
-  ctx.refNameCache.set(id, name);
+  ctx.refParentCache.set(id, r.parent);
+  const name = (await wholeRichText(plugin, r.text))?.trim();
+  if (name !== undefined) ctx.refNameCache.set(id, name);
   return name;
 }
 
-/** Resolve a reference rem id to its name; a missing target reads as '' (that is how dangling refs show). */
+/** Resolve a reference rem id to its name; one that can't be read reads as '' (that is how dangling refs show). */
 async function resolveRefName(plugin: RNPlugin, ctx: SyncContext, id: string): Promise<string> {
   return (await readRefName(plugin, ctx, id)) ?? '';
 }
@@ -1386,18 +1545,47 @@ async function slotToComparable(
 }
 
 /**
- * Canonical key for comparing a stored Link slot against a raw Zotero URL (F2). A Remnote link-rem
- * renders a prettified title (scheme dropped, `-` shown as a space, e.g. `example.org/zottest a`)
- * that never equals the raw URL (`https://example.org/zottest-a`), so a literal compare always
- * false-positives. We strip scheme/`www.` and all punctuation so only the meaningful characters
- * remain; genuine URL changes still differ, only punctuation-only differences are treated as equal.
+ * A web address as RemNote titles its page: without the scheme, "www." and a slash at the end, "-" shown as a space
+ * (`example.org/zottest a` for `https://example.org/zottest-a`). An address holds no spaces, so two that differ
+ * in more than that have different titles. (Until 2026-12-25 everything but letters and digits was dropped, which
+ * hid real changes: review F24.)
  */
-const linkKey = (s: string): string =>
-  s
-    .toLowerCase()
-    .replace(/^https?:\/\//, '')
-    .replace(/^www\./, '')
-    .replace(/[^a-z0-9]+/g, '');
+const linkTitle = (url: string): string =>
+  url
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^www\./i, '')
+    .replace(/\/+$/, '')
+    .replace(/[-\s]+/g, ' ')
+    .trim();
+
+/** The same web address, also when one of them was written out by a browser (`new URL`). */
+const sameAddress = (a: string, b: string): boolean => {
+  if (a.trim() === b.trim()) return true;
+  try {
+    return new URL(a.trim()).href === new URL(b.trim()).href;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * True if a Link slot's link page stands for `url`, whatever title RemNote gave the page: a site's own title, or a
+ * PDF's file name, says nothing of the address.
+ */
+async function linksTo(plugin: RNPlugin, rt: RichTextInterface | undefined, url: string): Promise<boolean> {
+  const ref = (rt ?? []).find((el) => typeof el !== 'string' && (el as { i?: string }).i === 'q') as { _id: string } | undefined;
+  if (!ref || !url) return false;
+  try {
+    const page = await plugin.rem.findOne(ref._id);
+    for (const powerup of [LINK_POWERUP, FILE_POWERUP])
+      if (page && (await page.hasPowerup(powerup)))
+        return sameAddress((await page.getPowerupProperty(powerup, 'URL')) ?? '', url);
+  } catch {
+    // Not told: the change is shown, and applying it writes the same link again.
+  }
+  return false;
+}
 
 /** True if the rich text contains at least one rem-reference element (`{i:'q'}`). */
 const hasRefElement = (rt: RichTextInterface | undefined): boolean =>
@@ -1428,7 +1616,7 @@ async function hasDanglingRef(
   return false;
 }
 
-/** Normalize a multi-value string to an order-independent canonical form (for collections). */
+/** A list, one entry a line, in an order-independent form (tag sets). */
 const asSortedSet = (s: string): string =>
   s
     .split('\n')
@@ -1444,6 +1632,34 @@ const displayValue = (s: string): string => {
   return one.length > 80 ? one.slice(0, 79) + '…' : one;
 };
 
+/** Whether a Date Added value is a path under that document: a year, its month and that month's day, in order. */
+async function isAddedPath(plugin: RNPlugin, ctx: SyncContext, rt: RichTextInterface | undefined): Promise<boolean> {
+  const ids = (rt ?? []).flatMap((el) => (typeof el !== 'string' && (el as { i?: string }).i === 'q' ? [(el as { _id: string })._id] : []));
+  if (ids.length !== 3) return false;
+  for (const id of ids) await readRefName(plugin, ctx, id); // also notes what each is under
+  const under = ids.map((id) => ctx.refParentCache.get(id));
+  return under[2] === ids[1] && under[1] === ids[0] && !!under[0] && (await resolveRefName(plugin, ctx, under[0])) === HIERARCHY.datesAdded;
+}
+
+/**
+ * The change that sets a doc's Date Added right (R-071), or undefined when it already holds the item's day —
+ * in this time zone or another (`isDayOf`) — or Zotero gives no timestamp. A slot never set, or pointing at a
+ * deleted date rem, holds no such day; nor does typed text, or a path under another document (review F37).
+ */
+async function dateAddedChange(
+  plugin: RNPlugin,
+  ctx: SyncContext,
+  rem: PluginRem,
+  timestamp: string
+): Promise<FieldChange | undefined> {
+  const to = dayParts(timestamp).join('-');
+  if (!to) return undefined;
+  const rt = await getSlotRichText(rem, SLOTS.dateAdded);
+  const from = await slotToComparable(plugin, ctx, rt);
+  if (isDayOf(from, timestamp) && (await isAddedPath(plugin, ctx, rt))) return undefined;
+  return { field: 'dateAdded', fromDisplay: displayValue(from), toDisplay: to };
+}
+
 /**
  * Compare an existing item doc's current slot values against freshly-computed metadata.
  * Only the Zotero-derived (updatable) fields are compared. Authors are order-sensitive;
@@ -1456,13 +1672,8 @@ export async function diffItem(
   meta: NormalizedMeta
 ): Promise<FieldChange[]> {
   const changes: FieldChange[] = [];
-  const compare = async (field: UpdatableField, slot: string, desired: string, set = false): Promise<void> => {
-    let from = await slotToComparable(plugin, ctx, await getSlotRichText(rem, slot));
-    let to = desired;
-    if (set) {
-      from = asSortedSet(from);
-      to = asSortedSet(to);
-    }
+  const compare = async (field: UpdatableField, slot: string, to: string): Promise<void> => {
+    const from = await slotToComparable(plugin, ctx, await getSlotRichText(rem, slot));
     if (from !== to) changes.push({ field, fromDisplay: displayValue(from), toDisplay: displayValue(to) });
   };
 
@@ -1474,10 +1685,11 @@ export async function diffItem(
     meta.authors.map((a) => (a.role ? `${a.name} (${a.role})` : a.name)).join(' ')
   );
   await compare('publication', SLOTS.publication, meta.publication);
-  // Link: compare by normalized URL key, not the link-rem's prettified display text (F2).
+  // Link: the text RemNote made of the address says enough; when the page has a title of its own, its address does.
   {
-    const from = await slotToComparable(plugin, ctx, await getSlotRichText(rem, SLOTS.link));
-    if (linkKey(from) !== linkKey(meta.link))
+    const rt = await getSlotRichText(rem, SLOTS.link);
+    const from = await slotToComparable(plugin, ctx, rt);
+    if (linkTitle(from) !== linkTitle(meta.link) && !(await linksTo(plugin, rt, meta.link)))
       changes.push({ field: 'link', fromDisplay: displayValue(from), toDisplay: displayValue(meta.link) });
   }
   // DOI: the value is stored as a reference to a link rem whose text is the bare DOI (clickable
@@ -1492,13 +1704,30 @@ export async function diffItem(
   }
   // "Date": compare the Year-Month-Day reference path (refs flatten to their names joined by "-").
   await compare('year', SLOTS.year, meta.dateParts.join('-'));
-  await compare(
-    'collections',
-    SLOTS.collections,
-    [...meta.collectionKeys].map((k) => collectionPath(ctx, k)).filter(Boolean).sort().join(' ')
-  );
+  const added = await dateAddedChange(plugin, ctx, rem, meta.dateAdded);
+  if (added) changes.push(added);
+  const collections = await collectionsChange(plugin, ctx, rem, meta);
+  if (collections) changes.push(collections);
 
   return changes;
+}
+
+/**
+ * The change that sets a doc's Collections right, or undefined when it shows the item's paths — or when Zotero's
+ * list doesn't name one of the item's collections, so what it should show can't be told (review F1). Also asked
+ * when nothing else of the item changed: renaming or moving a collection doesn't move its items' versions.
+ */
+async function collectionsChange(
+  plugin: RNPlugin,
+  ctx: SyncContext,
+  rem: PluginRem,
+  meta: Pick<NormalizedMeta, 'collectionKeys'>
+): Promise<FieldChange | undefined> {
+  if (unknownCollections(ctx, meta).length) return undefined;
+  const from = await slotToComparable(plugin, ctx, await getSlotRichText(rem, SLOTS.collections));
+  const to = collectionsText(ctx, meta.collectionKeys);
+  if (nameKey(from) === nameKey(to)) return undefined;
+  return { field: 'collections', fromDisplay: displayValue(from), toDisplay: displayValue(to) };
 }
 
 /**
@@ -1608,10 +1837,24 @@ export interface LookupDuplicate {
   name: string;
   canonical: PluginRem;
   duplicate: PluginRem;
-  /** Non-structural children of the duplicate that a fold moves under the canonical rem. */
+  /** Non-structural children of the duplicate that a fold moves under the canonical rem, and their ids. */
   childCount: number;
+  childIds: string[];
   /** Rems whose references a fold re-points from the duplicate to the canonical rem. */
   referenceCount: number;
+}
+
+/** What a date document holds, level by level: years, a year's months, a month's days. The rest is the user's. */
+const DATE_PART = [/^\d{4}$/, /^\d{2}$/, /^\d{2}$/];
+
+/**
+ * Whether a duplicate is more than a name with references to it: it has a back text, or a tag, that the copy to
+ * keep hasn't got. Folding would lose those, so such a one is left for the user (review F5).
+ */
+async function holdsMore(duplicate: PluginRem, canonical: PluginRem): Promise<boolean> {
+  if (duplicate.backText?.length && JSON.stringify(duplicate.backText) !== JSON.stringify(canonical.backText)) return true;
+  const kept = new Set((await canonical.getTagRems()).map((t) => t._id));
+  return (await duplicate.getTagRems()).some((t) => !kept.has(t._id));
 }
 
 /** The duplicate's children that a fold moves; powerup machinery stays and dies with the dup. */
@@ -1620,6 +1863,42 @@ async function movableChildren(rem: PluginRem): Promise<PluginRem[]> {
   for (const child of await rem.getChildrenRem()) {
     if (await isStructuralRem(child)) continue;
     out.push(child);
+  }
+  return out;
+}
+
+/**
+ * Items and the lookup documents under the Zotero root, by their current name, oldest first. One still under
+ * the name an earlier version gave it counts among them (R-071; `isOldLookupDoc`). Anything else under the root
+ * is the user's.
+ */
+async function lookupDocs(plugin: RNPlugin): Promise<Map<string, PluginRem[]>> {
+  const docs = new Map<string, PluginRem[]>();
+  const root = await findRoot(plugin);
+  if (!root) return docs;
+  const current = new Map<string, string>();
+  for (const name of Object.values(HIERARCHY)) {
+    if (name === HIERARCHY.root) continue;
+    current.set(name, name);
+    const old = OLD_DOC_NAMES[name];
+    if (old) current.set(old, name);
+  }
+  for (const child of await root.getChildrenRem()) {
+    const title = await remName(plugin, child);
+    const name = current.get(title);
+    if (!name || (await isStructuralRem(child)) || (title !== name && !(await isOldLookupDoc(plugin, child)))) continue;
+    docs.set(name, [...(docs.get(name) ?? []), child]);
+  }
+  for (const rems of docs.values()) rems.sort(byAge);
+  return docs;
+}
+
+/** The documents to rename: the copy a sync keeps (the oldest), when it still has its old name. */
+async function docRenames(plugin: RNPlugin, docs: Map<string, PluginRem[]>): Promise<DocRename[]> {
+  const out: DocRename[] = [];
+  for (const [to, [rem]] of docs) {
+    const from = await remName(plugin, rem);
+    if (from !== to) out.push({ id: `rn:${rem._id}`, rem, from, to });
   }
   return out;
 }
@@ -1635,21 +1914,25 @@ async function movableChildren(rem: PluginRem): Promise<PluginRem[]> {
  * arrive, `findByName` misses, B creates its own copy, and RemNote's sync then keeps BOTH; duplicated
  * parents (two "Archive"s) subsequently breed duplicated children. The OLDEST of each name is the one
  * kept (the same rule `oldestChildByName` uses, so all clients converge). Covers:
- *   1. the top-level docs themselves (Items + the six lookup docs) under the Zotero root,
- *   2. each lookup doc's entries, recursively for the nested Collections and Dates trees.
+ *   1. the top-level docs themselves (Items + the lookup docs — `docs`, from `lookupDocs`),
+ *   2. each lookup doc's entries, recursively for the nested Collections and date trees.
  * Same-name children that only become siblings AFTER a parent fold surface on the next preview.
+ * Left out: what the user put there — in a date tree, anything that isn't a date part — a copy that holds more
+ * than its name (`holdsMore`), and a rem whose name can't be read whole.
  */
-export async function findLookupDuplicates(plugin: RNPlugin, log?: SyncLog): Promise<LookupDuplicate[]> {
+async function findLookupDuplicates(
+  plugin: RNPlugin,
+  docs: Map<string, PluginRem[]>,
+  log?: SyncLog
+): Promise<LookupDuplicate[]> {
   const out: LookupDuplicate[] = [];
-  const root = await plugin.rem.findByName([HIERARCHY.root], null);
-  if (!root) return out;
 
-  const groupByName = async (parent: PluginRem, only?: Set<string>): Promise<Map<string, PluginRem[]>> => {
+  const groupByName = async (parent: PluginRem, only?: RegExp): Promise<Map<string, PluginRem[]>> => {
     const groups = new Map<string, PluginRem[]>();
     for (const child of await parent.getChildrenRem()) {
       if (await isStructuralRem(child)) continue;
-      const name = (await remName(plugin, child)).trim();
-      if (!name || (only && !only.has(name))) continue;
+      const name = (await wholeRichText(plugin, child.text))?.trim();
+      if (!name || (only && !only.test(name))) continue;
       const g = groups.get(name);
       if (g) g.push(child);
       else groups.set(name, [child]);
@@ -1658,60 +1941,50 @@ export async function findLookupDuplicates(plugin: RNPlugin, log?: SyncLog): Pro
   };
 
   const collect = async (groups: Map<string, PluginRem[]>, docName: string): Promise<void> => {
-    for (const [name, rems] of groups) {
+    for (const rems of groups.values()) {
       if (rems.length < 2) continue;
-      rems.sort((a, b) => a.createdAt - b.createdAt);
+      rems.sort(byAge);
       for (let i = 1; i < rems.length; i++) {
         const duplicate = rems[i];
+        const name = await remName(plugin, duplicate); // a document under its old name is shown by that name
+        if (await holdsMore(duplicate, rems[0])) {
+          log?.log('plan', `  "${name}" under ${docName} is there twice, but the second (id=${duplicate._id}) has a back or tags of its own: left alone.`);
+          continue;
+        }
+        const childIds = (await movableChildren(duplicate)).map((c) => c._id);
         out.push({
           id: `ld:${duplicate._id}`,
           docName,
           name,
           canonical: rems[0],
           duplicate,
-          childCount: (await movableChildren(duplicate)).length,
+          childCount: childIds.length,
+          childIds,
           referenceCount: (await duplicate.remsReferencingThis()).length,
         });
       }
     }
   };
 
-  const scanUnder = async (parent: PluginRem, label: string, recurse: boolean): Promise<void> => {
-    const groups = await groupByName(parent);
+  // `levels`: how deep a document's entries go (Infinity for Collections); `dates`: only date parts are entries.
+  const scanUnder = async (parent: PluginRem, label: string, levels: number, dates: boolean, depth = 0): Promise<void> => {
+    const groups = await groupByName(parent, dates ? DATE_PART[depth] : undefined);
     await collect(groups, label);
-    if (!recurse) return;
+    if (depth + 1 >= levels) return;
     for (const [childName, rems] of groups) {
       // Descend into every copy: a nested duplicate under a to-be-folded parent is still a
       // duplicate, and folds are keyed by rem id, so apply order does not matter.
-      for (const child of rems) await scanUnder(child, `${label}/${childName}`, true);
+      for (const child of rems) await scanUnder(child, `${label}/${childName}`, levels, dates, depth + 1);
     }
   };
 
-  // Top-level docs first (a duplicated "Collections"/"Items" doc hides half the tree). Only our
-  // known doc names are examined at root level — anything else under the Zotero root is the user's.
-  const topLevel = new Set<string>([
-    HIERARCHY.items,
-    HIERARCHY.types,
-    HIERARCHY.authors,
-    HIERARCHY.publications,
-    HIERARCHY.dates,
-    HIERARCHY.collections,
-    HIERARCHY.statuses,
-  ]);
-  await collect(await groupByName(root, topLevel), HIERARCHY.root);
-
-  for (const docName of [
-    HIERARCHY.types,
-    HIERARCHY.authors,
-    HIERARCHY.publications,
-    HIERARCHY.dates,
-    HIERARCHY.collections,
-    HIERARCHY.statuses,
-  ]) {
-    const doc = await plugin.rem.findByName([docName], root._id);
-    if (!doc) continue;
-    // Collections + Dates are NESTED trees, so scan their entries recursively.
-    await scanUnder(doc, docName, docName === HIERARCHY.collections || docName === HIERARCHY.dates);
+  // Top-level docs first (a duplicated "Collections"/"Items" doc hides half the tree), then the entries of the
+  // copy that is kept. Collections and the two date documents are NESTED trees, scanned recursively.
+  await collect(docs, HIERARCHY.root);
+  for (const [docName, [doc]] of docs) {
+    if (docName === HIERARCHY.items) continue;
+    const dates = docName === HIERARCHY.dates || docName === HIERARCHY.datesAdded;
+    await scanUnder(doc, docName, dates ? DATE_PART.length : docName === HIERARCHY.collections ? Infinity : 1, dates);
   }
 
   if (out.length)
@@ -1724,13 +1997,39 @@ export async function findLookupDuplicates(plugin: RNPlugin, log?: SyncLog): Pro
  * Manual fold, NOT `rem.merge`: RemNote's native merge was observed to leave the duplicate's inbound
  * references DANGLING (item docs' Collection(s) rendered "Loading"); do not reintroduce it.
  * Throws on failure so the caller counts the row as failed and the rem is left in place.
+ *
+ * The duplicate goes only when nothing is left in it. RemNote leaves out of a list any rem whose read failed, so
+ * everything the preview saw under it must be accounted for, and after the moves it is asked again, in every way
+ * there is, what the duplicate still holds and what still points at it (review F4: one paper left out of the list
+ * was deleted with the "empty" copy). `movedTo`: where the folds before this one in the run put their children.
  */
-export async function foldLookupDuplicate(plugin: RNPlugin, dup: LookupDuplicate, log?: SyncLog): Promise<void> {
-  const { canonical, duplicate } = dup;
+export async function foldLookupDuplicate(
+  plugin: RNPlugin,
+  dup: LookupDuplicate,
+  log?: SyncLog,
+  movedTo: Map<string, string> = new Map()
+): Promise<void> {
+  const canonical = await findRem(plugin, dup.canonical._id);
+  const duplicate = await findRem(plugin, dup.duplicate._id);
+  if (!canonical || !duplicate) throw new Error("RemNote doesn't give both copies just now");
+  const home = (rem: PluginRem): string | null => movedTo.get(rem.parent ?? '') ?? rem.parent;
+  const same = async (now: PluginRem, then: PluginRem): Promise<boolean> =>
+    now.parent === home(then) && (await remName(plugin, now)) === (await remName(plugin, then));
+  // (A document may have got its new name just now, by the rename before the folds.)
+  const renamed = OLD_DOC_NAMES[dup.docName === HIERARCHY.root ? await remName(plugin, canonical) : ''] !== undefined;
+  if (!(await same(duplicate, dup.duplicate)) || !(renamed || (await same(canonical, dup.canonical))) || (await holdsMore(duplicate, canonical)))
+    throw new Error('it changed since the preview; run "Get from Zotero" again');
+  const children = await movableChildren(duplicate);
+  for (const id of dup.childIds) {
+    if (children.some((c) => c._id === id)) continue;
+    const child = await findRem(plugin, id);
+    if (!child || child.parent === duplicate._id) throw new Error("RemNote doesn't give everything under it just now");
+  }
+
   // Moved children keep their order: `setParent` PREPENDS when given no index (SDK: "added to the
   // front"), which used to REVERSE a moved subtree — so append with a running position instead.
   let pos = (await canonical.getChildrenRem()).length;
-  for (const child of await movableChildren(duplicate)) {
+  for (const child of children) {
     await child.setParent(canonical, pos);
     pos += 1;
   }
@@ -1750,10 +2049,49 @@ export async function foldLookupDuplicate(plugin: RNPlugin, dup: LookupDuplicate
     if (refRem.text) await refRem.setText(repoint(refRem.text));
     if (refRem.backText) await refRem.setBackText(repoint(refRem.backText));
   }
+  movedTo.set(duplicate._id, canonical._id);
+  const left = await stillUnder(plugin, duplicate);
+  if (left.length) throw new Error(`${left.length} bullet(s) are still under it (${left.slice(0, 3).join(', ')})`);
+  for (const { _id } of await duplicate.remsReferencingThis()) {
+    const refRem = await plugin.rem.findOne(_id);
+    if ([...(refRem?.text ?? []), ...(refRem?.backText ?? [])].some((el) => typeof el !== 'string' && (el as { _id?: string })._id === duplicate._id))
+      throw new Error(`"${await remName(plugin, refRem!)}" still points at it`);
+  }
   // Chunked like every other deletion — a dup can still carry a subtree big enough to raise
   // RemNote's unanswerable bulk-delete confirmation (see removeRemDeep).
   await removeRemDeep(duplicate, SAFE_DELETE_SUBTREE, log, `fold duplicate "${dup.name}"`);
   log?.log('apply', `  folded duplicate "${dup.name}" under ${dup.docName} into the oldest copy.`);
+}
+
+/** The ids of what a rem still holds, RemNote's own machinery aside: its children as listed, those its subtree shows, and those it names itself. */
+async function stillUnder(plugin: RNPlugin, rem: PluginRem): Promise<string[]> {
+  const found = new Map((await rem.getChildrenRem()).map((r) => [r._id, r]));
+  const under = await rem.getDescendants();
+  const ids = new Set(under.map((r) => r._id));
+  // One whose own parent wasn't returned counts too: something above it went missing.
+  for (const r of under) if (r.parent === rem._id || !ids.has(r.parent ?? '')) found.set(r._id, r);
+  for (const id of (rem.children as string[] | undefined) ?? []) {
+    const r = found.has(id) ? undefined : await plugin.rem.findOne(id);
+    if (r?.parent === rem._id) found.set(id, r);
+  }
+  const left: string[] = [];
+  for (const r of found.values()) if (!(await isStructuralRem(r))) left.push(r._id);
+  return left;
+}
+
+/**
+ * What a page holds, as one mark: its title and every bullet under it. Taken at the preview and again before the
+ * page is deleted, so that nothing written into it in between goes with it (review F8). The References portals
+ * RemNote hides in a page when it is looked at don't count.
+ */
+async function contentMark(page: PluginRem): Promise<string> {
+  const under = await page.getDescendants();
+  const byId = new Map(under.map((r) => [r._id, r]));
+  const portals = new Set<string>();
+  for (const r of under) if (await isSearchPortal(r)) portals.add(r._id);
+  const hidden = (r?: PluginRem): boolean => !!r && (portals.has(r._id) || hidden(byId.get(r.parent ?? '')));
+  const lines = under.filter((r) => !hidden(r)).map((r) => JSON.stringify([r._id, r.parent, r.text, r.backText]));
+  return hashNoteSource([JSON.stringify(page.text), ...lines.sort()].join('\n'));
 }
 
 /**
@@ -1904,13 +2242,15 @@ export async function removeRemDeep(
  *
  * `rich` = false is the detection pass (~2 host calls: children + descendants). `rich` = true adds
  * heading level / todo state / sub-document detection at ~3 calls per rem, so it is only paid for
- * items actually being pushed — with `hashOverride` carrying the cheap hash forward so the marker
- * stays comparable run to run.
+ * items actually being pushed — with `probe`, the cheap build, whose hash goes into the marker so that
+ * it stays comparable run to run. If the two passes didn't read the same texts, one of them missed
+ * something (or the page was edited in between): that counts as unresolved, since the marker would
+ * claim lines the note hasn't got, for good (review F11).
  *
- * `unresolved` counts body links whose target could not be read (findOne found nothing or threw), and
- * bullets RemNote did not hand over (see `collectBody`). Their lines are missing from this build, so a
- * caller must never PUSH a note with `unresolved > 0` (R-034) — and such a build is never null either:
- * a body read in part is not known to be empty. A link whose target is gone but which RemNote marked as
+ * `unresolved` counts body links whose target or whose name could not be read (findOne found nothing or
+ * threw), and bullets RemNote did not hand over (see `collectBody`). Their lines are missing from this
+ * build, so a caller must never PUSH a note with `unresolved > 0` (R-034) — and such a build is never null
+ * either: a body read in part is not known to be empty. A link whose target is gone but which RemNote marked as
  * pointing at a DELETED rem is not unreadable: it is drawn as RemNote draws it (R-062, `deletedRefText`).
  * Exported for the dev test hook.
  *
@@ -1924,7 +2264,7 @@ export async function buildNoteForDoc(
   doc: PluginRem,
   name: string,
   rich: boolean,
-  hashOverride?: string,
+  probe?: Pick<NoteBuild, 'hash' | 'read'> | null,
   abstract?: string,
   why?: { reason?: NoNoteReason }
 ): Promise<NoteBuild | null> {
@@ -1932,7 +2272,7 @@ export async function buildNoteForDoc(
   const missing = new Set<string>();
   // Targets not found this build. One that RemNote marked as deleted is drawn as deleted (R-062).
   const gone = new Set<string>();
-  const lookup = async (id: string): Promise<string | null> => {
+  const lookup = async (id: string): Promise<string | null | undefined> => {
     try {
       return await readRefName(plugin, ctx, id);
     } catch {
@@ -1940,7 +2280,7 @@ export async function buildNoteForDoc(
     }
   };
   // `gone` follows the LATEST read of each target, so one failed lookup doesn't decide later ones.
-  const note = (id: string, found: string | null) => {
+  const note = (id: string, found: string | null | undefined) => {
     if (found === null) gone.add(id);
     else gone.delete(id);
   };
@@ -1949,7 +2289,7 @@ export async function buildNoteForDoc(
     // RemNote keeps the deleted mark after a restore: take a marked reference for deleted on a second miss only.
     if (found === null && deletedRefText(el) !== undefined) found = await lookup(id);
     note(id, found);
-    if (found === null && deletedRefText(el) === undefined) unresolved.add(id);
+    if (found === undefined || (found === null && deletedRefText(el) === undefined)) unresolved.add(id);
     return found ?? '';
   };
   // A link inside the hidden portal is never pushed, so an unreadable one must not hold a note back.
@@ -2018,7 +2358,14 @@ export async function buildNoteForDoc(
     missing: (id) => missing.add(id),
     ...(rich ? { linkUrl, refHighlight } : {}),
   });
-  const lines = all.filter((l) => !l.hidden && (l.text || l.kind !== 'bullet'));
+  // What is written: nothing hidden, no lines of the pages inside this one, and an empty bullet only above a
+  // line that is written, to keep that line in its place.
+  const lines: NoteLine[] = [];
+  for (const l of [...all].reverse()) {
+    if (l.hidden || l.nested) continue;
+    if (!isBlankLine(l) || (lines.length && lines[lines.length - 1].depth > l.depth)) lines.push(l);
+  }
+  lines.reverse();
   // Whatever could not be read may be the user's — so a body read in part is never called empty or
   // abstract-only (that would offer its note for the trash); the build comes back held instead.
   const partial = unresolved.size > 0 || missing.size > 0;
@@ -2037,7 +2384,8 @@ export async function buildNoteForDoc(
   }
 
   // Backlinks ("Referenced by"), kept per mo's 2026-09-01 decision. Best-effort: a failure here
-  // costs a section, never the push.
+  // costs a section, never the push. Nor does a name that can only be read in part hold the note back:
+  // the text that cites a paper may also point at a rem RemNote never finds (54 papers of mo's, 2026-12-25).
   // Deduped and SORTED: remsReferencingThis carries no ordering guarantee, and these lines are
   // hashed — an unstable order would re-push the note on every machine that returns a different
   // one. Every other order-sensitive comparison in this file is normalized the same way.
@@ -2069,7 +2417,11 @@ export async function buildNoteForDoc(
     lines,
     referencedBy,
   };
-  const built = buildNote(src, hashOverride);
+  const built = buildNote(src, probe?.hash);
+  const read = hashNoteSource(
+    JSON.stringify([all.filter((l) => !l.hidden && l.text).map((l) => l.text), referencedBy.map((r) => r.name)])
+  );
+  const differs = !!probe && probe.read !== read;
   // The hashes the same content had in the formats Remzot wrote before, so a caller can tell a note
   // that only needs re-rendering from one whose text changed. Newest first:
   //  · v0.3.0 (2026-11-05/06) — no hidden portal; every reference as its target's name (pins and
@@ -2087,20 +2439,24 @@ export async function buildNoteForDoc(
   ].filter((h, i, a) => h !== built.hash && a.indexOf(h) === i);
   return {
     ...built,
-    unresolved: unresolved.size + missing.size,
+    unresolved: unresolved.size + missing.size + Number(differs),
     unresolvedIds: [...unresolved, ...missing],
     missingBullets: missing.size,
+    differs,
     legacyHashes,
+    read,
+    nestedLines: all.filter((l) => l.nested && !l.hidden && l.text).length,
   };
 }
 
-/** Why a note was held back, in words: unreadable links, bullets RemNote did not hand over, or both. */
-function heldBackWhy(b: Pick<NoteBuild, 'unresolved' | 'missingBullets'>): string {
-  const links = b.unresolved - b.missingBullets;
+/** Why a note was held back, in words: unreadable links, bullets RemNote did not hand over, two readings that differ. */
+function heldBackWhy(b: Pick<NoteBuild, 'unresolved' | 'missingBullets' | 'differs'>): string {
+  const links = b.unresolved - b.missingBullets - Number(b.differs);
   const parts: string[] = [];
   if (links) parts.push(`${links} linked rem${links === 1 ? '' : 's'} could not be read`);
   if (b.missingBullets)
     parts.push(`${b.missingBullets} part${b.missingBullets === 1 ? '' : 's'} of the doc did not come back from RemNote`);
+  if (b.differs) parts.push('the doc read differently the second time');
   return parts.join(', and ') || 'part of it could not be read';
 }
 
@@ -2153,18 +2509,28 @@ export async function computeSyncPlan(
   log?.section('Compute sync plan (match by Zotero key)');
   log?.log('plan', `Zotero items to reconcile: ${items.length} (unique keys: ${zoteroKeys.size}).`);
 
-  // Housekeeping is now PLAN-ONLY: report the duplicate lookup rems as their own opt-out rows and
-  // fold them at apply time. (computeSyncPlan writes NOTHING to the KB — see findLookupDuplicates.)
-  const toFoldDuplicates = await findLookupDuplicates(plugin, log);
+  // Where the pages are. In RemNote's first seconds Items isn't found yet, and without its pages every paper would be
+  // made a second time (review F6).
+  let itemsDocs = await findItemsDocs(plugin);
+  for (let i = 0; !itemsDocs.length && ctx.lastSyncAt > 0 && i < ITEMS_TRIES; i++) {
+    await new Promise<void>((r) => setTimeout(r, ITEMS_WAIT_MS));
+    itemsDocs = await findItemsDocs(plugin);
+  }
 
-  const itemsParent = await findItemsParent(plugin);
-  if (!itemsParent) {
+  // Housekeeping is PLAN-ONLY: the documents to rename and the duplicate lookup rems are opt-out rows of
+  // their own, done at apply time. (computeSyncPlan writes NOTHING to the KB — see findLookupDuplicates.)
+  const docs = await lookupDocs(plugin);
+  const toRenameDocs = await docRenames(plugin, docs);
+  for (const r of toRenameDocs) log?.log('plan', `  RENAME "${r.from}" → "${r.to}" (id=${r.rem._id}).`);
+  const toFoldDuplicates = await findLookupDuplicates(plugin, docs, log);
+
+  if (!itemsDocs.length) {
     log?.log(
       'plan',
       'No existing "Zotero / Items" document — nothing to keep or delete; every Zotero item will be created.'
     );
   } else {
-    log?.log('plan', `Found "Zotero / Items" (id=${itemsParent._id}); scanning its children…`);
+    log?.log('plan', `Found "Zotero / Items" (id=${itemsDocs.map((d) => d._id).join(' and ')}); scanning its children…`);
   }
 
   const keptKeys = new Set<string>();
@@ -2177,16 +2543,27 @@ export async function computeSyncPlan(
   const alreadyPresent: KeptEntry[] = [];
   let skippedInternal = 0;
   let notesHeldBack = 0;
+  let notesTooLong = 0;
+  const holdNote = (shown: string, why: string): void => {
+    notesHeldBack += 1;
+    if (notesHeldBack <= HELD_LOG_CAP) log?.log('plan', `  NOTE   "${shown}" held back — ${why}.`);
+  };
   let tagPushesHeldBack = 0;
+  let tagsUnread = 0;
   let tagReadsFailed = 0;
   let pushesFromRowsOnly = 0;
   let pushesRemoving = 0;
   ctx.pushHeld = new Map();
   let listed = 0;
   let diagged = 0;
+  let leftAlone = 0;
+  const leftAloneKeys = new Set<string>();
+  const winnerIds = new Map<string, string>();
+  const seenPages = (ctx.seenPages = new Set());
 
-  if (itemsParent) {
-    const children = await itemsParent.getChildrenRem();
+  if (itemsDocs.length) {
+    const children = (await Promise.all(itemsDocs.map((doc) => doc.getChildrenRem()))).flat();
+    for (const child of children) seenPages.add(child._id);
     log?.log('plan', `Raw children of Items (incl. Remnote-internal rems): ${children.length}.`);
 
     // ── Pass 0: classify children (skip internal; split keyed vs keyless). ──
@@ -2211,7 +2588,11 @@ export async function computeSyncPlan(
       }
       const key = await storedKey(child);
       if (key) keyedDocs.push({ child, name, key });
-      else keylessDocs.push({ child, name });
+      else if ((await wholeRichText(plugin, child.text)) === null) {
+        // Neither matched nor deleted by a name that isn't all there (review F2).
+        leftAlone += 1;
+        log?.log('plan', `  LEFT ALONE "${shown}" — RemNote can't read its whole name just now (id=${child._id}).`);
+      } else keylessDocs.push({ child, name });
     }
 
     // ── Pass 1: duplicate-key guard — one Zotero key per doc. Keep the OLDEST doc (earliest
@@ -2223,21 +2604,23 @@ export async function computeSyncPlan(
         winnerByKey.set(doc.key, doc);
         continue;
       }
-      const loser = doc.child.createdAt < prev.child.createdAt ? prev : doc;
+      const loser = byAge(doc.child, prev.child) < 0 ? prev : doc;
       const winner = loser === prev ? doc : prev;
       winnerByKey.set(doc.key, winner);
-      toDelete.push({ id: `d:${loser.child._id}`, name: loser.name, reason: 'duplicate-key', rem: loser.child });
+      toDelete.push({ id: `d:${loser.child._id}`, name: loser.name, reason: 'duplicate-key', rem: loser.child, key: doc.key, mark: '' });
       log?.log(
         'plan',
         `  DELETE "${loser.name || '(untitled)'}" — duplicate of key ${doc.key} (kept oldest doc id=${winner.child._id}).`
       );
     }
 
+    for (const [key, { child }] of winnerByKey) winnerIds.set(key, child._id);
+
     // ── Pass 2: reconcile each unique keyed doc against Zotero. ──
     for (const { child, name, key } of winnerByKey.values()) {
       const shown = name || '(untitled)';
       if (!zoteroKeys.has(key)) {
-        toDelete.push({ id: `d:${child._id}`, name, reason: 'missing-from-zotero', rem: child });
+        toDelete.push({ id: `d:${child._id}`, name, reason: 'missing-from-zotero', rem: child, key, mark: '' });
         if (listed < LOG_LIST_CAP)
           log?.log('plan', `  DELETE "${shown}" — key ${key} no longer in Zotero (id=${child._id}).`);
         listed += 1;
@@ -2266,7 +2649,7 @@ export async function computeSyncPlan(
       let needDiff = Number(storedV) !== item.version;
       if (!needDiff)
         needDiff = !(await slotToComparable(plugin, ctx, await getSlotRichText(child, SLOTS.title)));
-      if (!needDiff && item.data.DOI?.trim()) {
+      if (!needDiff && itemDoi(item.data)) {
         // Re-diff when the DOI slot is empty (pre-DOI doc) OR still plain text (pre-hyperlink
         // doc) — both upgrade to the clickable bare-DOI link rem via a normal field update.
         const doiRt = await getSlotRichText(child, SLOTS.doi);
@@ -2279,6 +2662,10 @@ export async function computeSyncPlan(
         const stored = await slotToComparable(plugin, ctx, await getSlotRichText(child, SLOTS.year));
         needDiff = stored !== parseDateParts(item.meta?.parsedDate, item.data.date).join('-');
       }
+      // Date Added is filled on the first sync that knows it (R-071) and set right when it isn't the item's day.
+      if (!needDiff) needDiff = !!(await dateAddedChange(plugin, ctx, child, item.data.dateAdded ?? ''));
+      // Renaming or moving a collection in Zotero doesn't move its items' versions (review 01-21).
+      if (!needDiff) needDiff = !!(await collectionsChange(plugin, ctx, child, { collectionKeys: item.data.collections ?? [] }));
       if (!needDiff)
         // Repair gate: a slot ref that no longer resolves (dangling — renders "Loading") means
         // the doc needs its metadata rewritten against live lookup rems.
@@ -2287,7 +2674,6 @@ export async function computeSyncPlan(
           SLOTS.authors,
           SLOTS.publication,
           SLOTS.year,
-          SLOTS.collections,
         ]);
       const changes = needDiff ? await diffItem(plugin, ctx, child, extractMetadata(item, ctx.meta)) : [];
       // Name reconciliation: keep the doc title == the REAL Zotero/Better-BibTeX citation key. Gated
@@ -2336,12 +2722,20 @@ export async function computeSyncPlan(
           // Never a smaller tag set for a doc whose properties couldn't be read: the push replaces the
           // item's tags exactly (R-064); nor one that may drop the tag an unreadable reference stands for.
           const heldWhy = !push.ok ? push.why : unresolvedHold(push, zoteroTags);
+          // A push that only adds goes without the tag an unreadable reference stands for; the paper is then
+          // looked at again next run, so the tag can follow (R-075).
+          const unread = push.ok ? push.unresolved.length : 0;
+          if (heldWhy || unread) ctx.pushHeld!.set(child._id, baseline);
           if (heldWhy) {
             tagPushesHeldBack += 1;
             if (!push.ok && push.readFailed) tagReadsFailed += 1;
-            ctx.pushHeld!.set(child._id, baseline);
             if (tagPushesHeldBack <= HELD_LOG_CAP)
               log?.log('plan', `  PUSH   "${shown}" held back — ${heldWhy} (id=${child._id}).`);
+          } else if (push.ok && unread && asSortedSet(push.tags.join('\n')) === asSortedSet(zoteroTags.join('\n'))) {
+            // Nothing to send but the tag that can't be read: said too, or the run would pass for complete (F36).
+            tagsUnread += 1;
+            if (tagsUnread <= HELD_LOG_CAP)
+              log?.log('plan', `  PUSH   "${shown}" — ${push.unresolved.join(', ')}, which RemNote can't read; the rest matches Zotero (id=${child._id}).`);
           } else if (push.ok && asSortedSet(push.tags.join('\n')) !== asSortedSet(zoteroTags.join('\n'))) {
             const removes = tagsRemoved(push.tags, zoteroTags);
             if (!docEdited) pushesFromRowsOnly += 1;
@@ -2358,13 +2752,16 @@ export async function computeSyncPlan(
               byPropertyEdit: !docEdited,
               ...(push.withoutFill ? { withoutFill: push.withoutFill } : {}),
               baseline,
+              ...(unread ? { unread } : {}),
             });
             if (listed < LOG_LIST_CAP)
               log?.log(
                 'plan',
                 `  PUSH   "${shown}" — ${docEdited ? 'edited in Remnote' : 'Status, Rating or Tags edited in Remnote'} → Zotero tags [${push.tags.join(
                   ', '
-                )}] (was [${zoteroTags.join(', ')}]${removes.length ? `; removes ${removes.join(', ')}` : ''}).`
+                )}] (was [${zoteroTags.join(', ')}]${removes.length ? `; removes ${removes.join(', ')}` : ''}${
+                  unread ? `; without ${push.unresolved.join(', ')}, which RemNote can't read` : ''
+                }).`
               );
           }
         }
@@ -2379,7 +2776,7 @@ export async function computeSyncPlan(
         try {
           const why: { reason?: NoNoteReason } = {};
           const probe = await buildNoteForDoc(plugin, ctx, child, name, false, undefined, item.data.abstractNote, why);
-          const existing = ctx.notesByParent.get(key);
+          const existing = await ownNote(plugin, child, ctx.notesByParent.get(key));
           if (!probe) {
             // Nothing of the user's to push. A note Remzot wrote earlier would otherwise stay in
             // Zotero for good, so it is offered for the trash — unticked in the popup, and only when
@@ -2401,9 +2798,7 @@ export async function computeSyncPlan(
                   'plan',
                   `  NOTE   "${shown}" — nothing of yours left (${why.reason}); its Zotero note ${existing.key} is offered for the trash.`
                 );
-              } else {
-                log?.log('plan', `  NOTE   "${shown}" read empty once but not on a second read — note left alone.`);
-              }
+              } else holdNote(shown, 'the doc read empty once, but not a moment later');
             }
           } else if (!probe.empty || probe.unresolved) {
             const storedHash = existing ? extractNoteHash(existing.note) : null;
@@ -2414,21 +2809,20 @@ export async function computeSyncPlan(
               const formatOnly = !!storedHash && probe.legacyHashes.includes(storedHash);
               const built = probe.unresolved
                 ? probe
-                : (await buildNoteForDoc(plugin, ctx, child, name, true, probe.hash, item.data.abstractNote)) ?? probe;
+                : (await buildNoteForDoc(plugin, ctx, child, name, true, probe, item.data.abstractNote)) ?? {
+                    ...probe,
+                    unresolved: 1, // the second reading found nothing at all
+                    differs: true,
+                  };
               if (built.unresolved) {
                 // A linked rem or a bullet came back empty, so the "difference" may be nothing but the
                 // missing lines — never stage a note read like that (R-034). A link to a missing rem that
                 // RemNote did not mark as deleted keeps the note held back until the link is removed,
                 // hence the ids in the log.
-                notesHeldBack += 1;
-                if (notesHeldBack <= HELD_LOG_CAP)
-                  log?.log(
-                    'plan',
-                    `  NOTE   "${shown}" held back — ${heldBackWhy(built)} (${built.unresolvedIds
-                      .slice(0, 3)
-                      .join(', ')}${built.unresolved > 3 ? ', …' : ''}).`
-                  );
+                const ids = built.unresolvedIds;
+                holdNote(shown, heldBackWhy(built) + (ids.length ? ` (${ids.slice(0, 3).join(', ')}${ids.length > 3 ? ', …' : ''})` : ''));
               } else if (built.tooLong) {
+                notesTooLong += 1;
                 log?.log(
                   'plan',
                   `  NOTE   "${shown}" SKIPPED — ${built.html.length} chars exceeds Zotero's 500,000-char note limit.`
@@ -2451,13 +2845,15 @@ export async function computeSyncPlan(
                     'plan',
                     `  NOTE   "${shown}" — ${
                       formatOnly ? 'update note, format only' : existing ? 'update note' : 'create note'
-                    } (${built.lineCount} line(s)).`
+                    } (${built.lineCount} line(s)${
+                      built.nestedLines ? `; ${built.nestedLines} more in pages inside it are left out` : ''
+                    }).`
                   );
               }
             }
           }
         } catch (err) {
-          log?.log('plan', `  NOTE   "${shown}" scan failed: ${errMsg(err)}`);
+          holdNote(shown, `it could not be compared: ${errMsg(err)}`);
         }
       }
       listed += 1;
@@ -2465,27 +2861,41 @@ export async function computeSyncPlan(
 
     // ── Pass 3: keyless docs — try to ADOPT by citation key before deleting. A doc created by
     // a citation picker is named by the item's citekey; deleting+recreating it would break every
-    // existing reference to it. Exact name == data.citationKey, against items not already kept
-    // and not already claimed by another match. Unmatched keyless docs → Will delete (no-key). ──
-    const itemByCitekey = new Map<string, ZoteroItem>();
+    // existing reference to it. Exact name == data.citationKey, against items without a page.
+    // Unmatched keyless docs → Will delete (no-key).
+    // Which page is which paper's must be certain: with several papers under one citation key, or
+    // several such pages for a paper without one, the pages are left alone, and no other page is
+    // made for those papers (review F9). ──
+    const byCitekey = new Map<string, ZoteroItem[]>();
     for (const item of items) {
       const ck = item.data.citationKey?.trim();
-      if (ck && !keptKeys.has(item.key) && !itemByCitekey.has(ck)) itemByCitekey.set(ck, item);
+      if (ck) byCitekey.set(ck, [...(byCitekey.get(ck) ?? []), item]);
     }
-    const claimedKeys = new Set<string>();
+    const pagesByName = new Map<string, number>();
+    for (const { name } of keylessDocs) pagesByName.set(name, (pagesByName.get(name) ?? 0) + 1);
     for (const { child, name } of keylessDocs) {
       const shown = name || '(untitled)';
-      const match = itemByCitekey.get(name);
-      if (match && !claimedKeys.has(match.key)) {
-        claimedKeys.add(match.key);
-        toMatch.push({ id: `m:${child._id}`, name, rem: child, item: match });
+      const papers = byCitekey.get(name) ?? [];
+      const free = papers.filter((item) => !keptKeys.has(item.key));
+      if (free.length && (papers.length > 1 || pagesByName.get(name)! > 1)) {
+        leftAlone += 1;
+        free.forEach((item) => leftAloneKeys.add(item.key));
         if (listed < LOG_LIST_CAP)
           log?.log(
             'plan',
-            `  MATCH  "${shown}" — name equals citekey of Zotero ${match.key}; will adopt (id=${child._id}).`
+            `  LEFT ALONE "${shown}" — ${
+              papers.length > 1 ? `${papers.length} papers in Zotero have this citation key` : `${pagesByName.get(name)} pages without a Zotero key have this name`
+            }, so which belongs to which can't be told (id=${child._id}).`
+          );
+      } else if (free.length) {
+        toMatch.push({ id: `m:${child._id}`, name, rem: child, item: free[0] });
+        if (listed < LOG_LIST_CAP)
+          log?.log(
+            'plan',
+            `  MATCH  "${shown}" — name equals citekey of Zotero ${free[0].key}; will adopt (id=${child._id}).`
           );
       } else {
-        toDelete.push({ id: `d:${child._id}`, name, reason: 'no-key', rem: child });
+        toDelete.push({ id: `d:${child._id}`, name, reason: 'no-key', rem: child, key: '', mark: '' });
         if (listed < LOG_LIST_CAP)
           log?.log('plan', `  DELETE "${shown}" — no Zotero key stored (id=${child._id}).`);
       }
@@ -2499,7 +2909,7 @@ export async function computeSyncPlan(
   const matchedKeys = new Set(toMatch.map((m) => m.item.key));
   const toCreate: CreateEntry[] = [];
   for (const item of items) {
-    if (keptKeys.has(item.key) || matchedKeys.has(item.key)) continue;
+    if (keptKeys.has(item.key) || matchedKeys.has(item.key) || leftAloneKeys.has(item.key)) continue;
     const collections = [...new Set(item.data.collections ?? [])]
       .map((k) => collectionPath(ctx, k))
       .filter(Boolean)
@@ -2532,38 +2942,62 @@ export async function computeSyncPlan(
   }
 
   // PARTIAL-FETCH GUARD: a doc is staged `missing-from-zotero` only because its key wasn't in the
-  // fetched set — so an INCOMPLETE fetch (transient short page, rate-limit truncation, re-scoped
-  // library) would falsely delete real docs. Detect incompleteness two ways and suppress just those
-  // deletions (no-key / duplicate-key deletes don't depend on fetch completeness, so they still run):
+  // fetched set, and `no-key` because no paper there has its name — so an INCOMPLETE fetch (transient
+  // short page, rate-limit truncation, re-scoped library) would falsely delete real docs. Detect
+  // incompleteness two ways and suppress those deletions (duplicate-key deletes don't depend on it):
   //  (1) PRECISE: Zotero's Total-Results > what we fetched ⇒ the fetch was truncated. A genuine
   //      shrink reports Total-Results == items.length, so this never trips on real deletions.
   //  (2) FALLBACK (no Total-Results header): on a non-first run, ≥half of the keyed docs we saw
   //      suddenly missing (and an absolute floor) is treated as suspicious rather than real.
+  // The same mass WITH a total, or another library in the settings, is a complete answer to the wrong
+  // question: `suspect`, below.
   const reportedTotal = opts?.reportedTotal ?? 0;
   const missingFromZotero = toDelete.filter((d) => d.reason === 'missing-from-zotero');
+  ctx.missingPages = new Set(missingFromZotero.map((d) => d.rem._id));
   const keyedSeen = keptKeys.size + missingFromZotero.length;
   const fetchTruncated = reportedTotal > 0 && items.length < reportedTotal;
-  const massMissingNoTotal =
-    reportedTotal === 0 &&
-    ctx.lastSyncAt > 0 &&
-    keyedSeen >= 20 &&
-    missingFromZotero.length / keyedSeen >= 0.5;
+  const massMissing = keyedSeen >= MASS_MISSING_MIN && missingFromZotero.length / keyedSeen >= MASS_MISSING_SHARE;
+  const massMissingNoTotal = reportedTotal === 0 && ctx.lastSyncAt > 0 && massMissing;
+  const unvouched = toDelete.filter((d) => d.reason !== 'duplicate-key');
   const partialFetchSkippedDeletes =
-    !emptyLibrarySkippedDeletes && missingFromZotero.length > 0 && (fetchTruncated || massMissingNoTotal);
+    !emptyLibrarySkippedDeletes && unvouched.length > 0 && (fetchTruncated || massMissingNoTotal);
   if (partialFetchSkippedDeletes) {
     log?.log(
       'plan',
       `SAFETY GUARD: fetched ${items.length} item(s) but ${
         reportedTotal ? `Zotero reports Total-Results=${reportedTotal}` : 'could not confirm the library total'
-      }; ${missingFromZotero.length} keyed doc(s) appear missing — suppressing those deletions (likely a truncated/throttled fetch, not real removals). Re-run a complete sync to delete genuinely-removed items.`
+      }; ${missingFromZotero.length} keyed doc(s) appear missing, ${unvouched.length - missingFromZotero.length} have no key — suppressing those deletions (likely a truncated/throttled fetch, not real removals). Re-run a complete sync to delete genuinely-removed items.`
     );
   }
 
-  const finalDelete = emptyLibrarySkippedDeletes
+  const suspect =
+    ctx.libraryId && ctx.libraryId !== ctx.userId
+      ? `The Zotero User ID in the settings (${ctx.userId}) is not the one these pages were synced with (${ctx.libraryId})`
+      : massMissing
+      ? `${missingFromZotero.length} of the ${keyedSeen} papers here are not in this Zotero library`
+      : !itemsDocs.length && ctx.lastSyncAt > 0
+      ? 'RemNote gives no Zotero › Items, although this library was synced before'
+      : undefined;
+  if (suspect) log?.log('plan', `SAFETY GUARD: ${suspect}. Creations, matches and deletions are left unticked.`);
+
+  const wanted = emptyLibrarySkippedDeletes
     ? []
     : partialFetchSkippedDeletes
-    ? toDelete.filter((d) => d.reason !== 'missing-from-zotero')
+    ? toDelete.filter((d) => d.reason === 'duplicate-key')
     : toDelete;
+  // What each of these pages holds, for Apply to compare (review F8). One that can't be read is not offered.
+  const finalDelete: DeleteEntry[] = [];
+  for (const entry of wanted) {
+    try {
+      entry.mark = await contentMark(entry.rem);
+      if (entry.reason === 'duplicate-key')
+        entry.keptId = winnerIds.get(entry.key);
+      finalDelete.push(entry);
+    } catch (err) {
+      leftAlone += 1;
+      log?.log('plan', `  LEFT ALONE "${entry.name || '(untitled)'}" — what is under it can't be read (${errMsg(err)}; id=${entry.rem._id}).`);
+    }
+  }
 
   // NOTES GUARD (R-034): held-back notes were never staged, but a run that held back many — or that
   // would rewrite a large share of the existing Zotero notes at once — is a sign RemNote was not
@@ -2597,6 +3031,9 @@ export async function computeSyncPlan(
       'plan',
       `${tagPushesHeldBack} tag push(es) held back — their Status, Rating or Tags could not be read or told (R-064); they are looked at again next run.`
     );
+  // Left unticked, they aren't sent by this Apply, which moves lastSync all the same (review F16).
+  if (tagPushesSuspect) for (const p of toPushTags) ctx.pushHeld.set(p.rem._id, p.baseline);
+  ctx.openChanges = new Set(toUpdate.filter((e) => e.changes.some((c) => !ALWAYS_COMPARED.has(c.field))).map((e) => e.rem._id));
   if (tagPushesSuspect)
     log?.log(
       'plan',
@@ -2605,7 +3042,7 @@ export async function computeSyncPlan(
 
   log?.log(
     'plan',
-    `Plan summary → create=${toCreate.length}, update=${toUpdate.length}, match=${toMatch.length} (finish=${toFinish}), push=${toPushTags.length} (byPropertyEditOnly=${pushesFromRowsOnly}, removing=${pushesRemoving}), tagPushesHeldBack=${tagPushesHeldBack} (readsFailed=${tagReadsFailed}), tagPushesSuspect=${tagPushesSuspect}, notes=${toPushNotes.length} (formatOnly=${formatOnlyNotes}), notesToTrash=${toTrashNotes.length}, notesHeldBack=${notesHeldBack}, delete=${finalDelete.length}, skippedInternal=${skippedInternal}, emptyLibrarySkippedDeletes=${emptyLibrarySkippedDeletes}, partialFetchSkippedDeletes=${partialFetchSkippedDeletes}, notesSuspect=${notesSuspect}.`
+    `Plan summary → create=${toCreate.length}, update=${toUpdate.length}, match=${toMatch.length} (finish=${toFinish}), push=${toPushTags.length} (byPropertyEditOnly=${pushesFromRowsOnly}, removing=${pushesRemoving}), tagPushesHeldBack=${tagPushesHeldBack} (readsFailed=${tagReadsFailed}), tagPushesSuspect=${tagPushesSuspect}, notes=${toPushNotes.length} (formatOnly=${formatOnlyNotes}), notesToTrash=${toTrashNotes.length}, notesHeldBack=${notesHeldBack}, notesTooLong=${notesTooLong}, delete=${finalDelete.length}, skippedInternal=${skippedInternal}, emptyLibrarySkippedDeletes=${emptyLibrarySkippedDeletes}, partialFetchSkippedDeletes=${partialFetchSkippedDeletes}, notesSuspect=${notesSuspect}.`
   );
 
   return {
@@ -2615,6 +3052,7 @@ export async function computeSyncPlan(
     updateGroups: buildGroups(ctx, toUpdate),
     toMatch,
     toDelete: finalDelete,
+    toRenameDocs,
     toFoldDuplicates,
     toPushTags,
     toPushNotes,
@@ -2622,9 +3060,13 @@ export async function computeSyncPlan(
     alreadyPresent,
     emptyLibrarySkippedDeletes,
     partialFetchSkippedDeletes,
+    suspect,
+    leftAlone,
     notesHeldBack,
+    notesTooLong,
     notesSuspect,
     tagPushesHeldBack,
+    tagsUnread,
     tagPushesFromPropertyEdits: pushesFromRowsOnly,
     tagPushesRemoving: pushesRemoving,
     tagPushesSuspect,
@@ -2706,20 +3148,50 @@ async function findPowerup(plugin: RNPlugin, code: string): Promise<PluginRem | 
 }
 
 /**
- * Whether the running IE registers `slot`, asked by IE's own code. Both slots this is asked about are
- * VISIBLE in mo's fork, and RemNote answers `getPowerupSlotByCode` for a visible slot; it THROWS for a
- * hidden slot and for a code the running IE doesn't register (both live, 2026-11-30; IE's own
+ * Whether a running plugin registers `slot` on `powerup`, asked by the codes. The slots this is asked about are
+ * VISIBLE (IE's two in mo's fork), and RemNote answers `getPowerupSlotByCode` for a visible slot; it THROWS for a
+ * hidden slot and for a code the running plugin doesn't register (both live, 2026-11-30; IE's own
  * powerup_slot_compat.ts records the hidden-slot refusal). A lookup that fails for any other reason
  * answers false too, so the log says a slot was not FOUND, not that it isn't there. Deliberately NOT
  * looked up by name: the fork's slot rems stay in the KB
  * after the original IE replaces it, and RemNote silently drops a write to a slot the running IE doesn't
  * register — a name match there made the log claim First Added and Rotation were written when nothing was.
  */
-async function hasIeSlot(plugin: RNPlugin, slot: string): Promise<boolean> {
+async function hasSlot(plugin: RNPlugin, powerup: string, slot: string): Promise<boolean> {
   try {
-    return !!(await plugin.powerup.getPowerupSlotByCode(IE.powerup, slot));
+    return !!(await plugin.powerup.getPowerupSlotByCode(powerup, slot));
   } catch {
     return false;
+  }
+}
+
+/**
+ * The Zotero Item powerup, once it has every property this version writes — else an error that says to reload
+ * the plugin (R-020). RemNote adds a property only when the plugin loads, and refuses each write to one it
+ * doesn't know. Date Added is the newest property. When RemNote fails to answer at all, that is asked again and
+ * then said: a reload wouldn't help (review F30).
+ */
+export async function registeredPowerup(plugin: RNPlugin): Promise<PluginRem> {
+  for (let attempt = 0; ; attempt++) {
+    let missing = 'is not registered';
+    try {
+      const powerup = await plugin.powerup.getPowerupByCode(ZOTERO_ITEM_POWERUP);
+      if (powerup) {
+        missing = 'has no Date Added property yet';
+        if (await plugin.powerup.getPowerupSlotByCode(ZOTERO_ITEM_POWERUP, SLOTS.dateAdded)) return powerup;
+      }
+    } catch (err) {
+      // RemNote's two ways of saying it has no such powerup, or no such property.
+      if (!/cannot find powerup|only supports visible/i.test(errMsg(err))) {
+        if (attempt) throw new Error(`RemNote didn't say whether the Zotero Item powerup is ready (${errMsg(err)}). Try again in a moment. No changes were made.`);
+        await new Promise<void>((r) => setTimeout(r, 300));
+        continue;
+      }
+    }
+    throw new Error(
+      `The Zotero Item powerup ${missing} — reload the plugin (toggle it off and on in Settings → Plugins) and try ` +
+        'again. No changes were made.'
+    );
   }
 }
 
@@ -2735,6 +3207,20 @@ async function readIeSlot(rem: PluginRem, slot: string): Promise<string> {
     return typeof v === 'string' ? v.trim() : '';
   } catch {
     return '';
+  }
+}
+
+/**
+ * Whether a rem carries IE's powerup and nothing else of it: an enrolment that was cut off right after the tag (review
+ * F32). IE itself, and Remzot, write the priority and the history together. A read that fails tells nothing: false.
+ */
+async function isBareIncremental(rem: PluginRem): Promise<boolean> {
+  try {
+    for (const slot of [IE.prioritySlot, IE.repHistSlot])
+      if (((await rem.getPowerupProperty(IE.powerup, slot)) ?? '').trim()) return false;
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -2768,15 +3254,15 @@ async function getIncSetup(plugin: RNPlugin, ctx: SyncContext, log?: SyncLog): P
       log?.log('apply', 'Incremental Everything is not installed or not running — skipped making items incremental.');
     } else {
       // Closest incremental-tagged ancestor of new item docs: Items (their parent), else Zotero (root).
-      const itemsRem = await findItemsParent(plugin);
-      const rootRem = await plugin.rem.findByName([HIERARCHY.root], null);
+      const [itemsRem] = await findItemsDocs(plugin);
+      const rootRem = await findRoot(plugin);
       let incParent: PluginRem | undefined;
       if (itemsRem && (await itemsRem.hasPowerup(IE.powerup))) incParent = itemsRem;
       else if (rootRem && (await rootRem.hasPowerup(IE.powerup))) incParent = rootRem;
 
       // mo's fork of IE registers two more slots; checked by IE's own codes, written only if there.
-      const firstAdded = await hasIeSlot(plugin, IE.firstAddedSlot);
-      const hasRotation = await hasIeSlot(plugin, IE.rotationSlot);
+      const firstAdded = await hasSlot(plugin, IE.powerup, IE.firstAddedSlot);
+      const hasRotation = await hasSlot(plugin, IE.powerup, IE.rotationSlot);
       let priority: number = IE.defaultPriority;
       let inherited = false;
       let rotation: string | undefined = hasRotation ? IE.defaultRotation : undefined;
@@ -2827,7 +3313,9 @@ export async function makeIncremental( // exported for scripts/ie-unit.ts
   log?: SyncLog
 ): Promise<void> {
   try {
-    if (await rem.hasPowerup(IE.powerup)) return; // already incremental — don't reset its schedule
+    // Already incremental — don't reset its schedule. Only the powerup of a run cut short gets the rest.
+    const tagged = await rem.hasPowerup(IE.powerup);
+    if (tagged && !(await isBareIncremental(rem))) return;
     const setup = await getIncSetup(plugin, ctx, log); // null = setting off, or IE not running
     if (!setup) return;
     // Dismissed from IE's queue by the user: leave it out. Can only happen on ADOPT (an existing doc).
@@ -2840,7 +3328,7 @@ export async function makeIncremental( // exported for scripts/ie-unit.ts
       log?.log('apply', "Not made incremental: today's daily document could not be read.");
       return;
     }
-    await rem.addPowerup(IE.powerup);
+    if (!tagged) await rem.addPowerup(IE.powerup);
     try {
       await rem.setPowerupProperty(IE.powerup, IE.nextRepDateSlot, dateRef);
       await rem.setPowerupProperty(IE.powerup, IE.originalIncDateSlot, dateRef);
@@ -2969,6 +3457,8 @@ export async function createItemDoc(
 
 /** The subset of changes to actually apply (after the user's per-item selection). */
 export interface ApplySelection {
+  /** Lookup documents to rename — before anything else. Optional: absent means none. */
+  toRenameDocs?: DocRename[];
   /** Duplicate lookup rems the user left ticked — folded FIRST so later writes see one canonical rem each. */
   toFoldDuplicates: LookupDuplicate[];
   toCreate: CreateEntry[];
@@ -3005,6 +3495,7 @@ export async function applySyncPlan(
   callbacks: ApplyCallbacks = {},
   log?: SyncLog
 ): Promise<{
+  renamed: number;
   folded: number;
   created: number;
   updated: number;
@@ -3013,24 +3504,39 @@ export async function applySyncPlan(
   notesPushed: number;
   notesTrashed: number;
   deleted: number;
+  /** Set when the time of this sync couldn't be saved: the next preview then looks again at what this one did. */
+  notSaved?: string;
 }> {
   const onItemDone = callbacks.onItemDone ?? (() => {});
 
-  // PRECONDITION: the Zotero Item powerup MUST be registered before we mutate ANYTHING. If it isn't
-  // (plugin not finished activating, or not reloaded after an update), then computeSyncPlan also
-  // mis-read every doc as keyless — `storedKey` swallows the read error and returns '' — so the
-  // plan's deletions/adoptions are bogus. The create/adopt phases used to throw on a missing powerup,
-  // but ONLY after the delete/update/push loops had already committed irreversibly (net data loss
-  // with nothing recreated). Check up front so a missing powerup aborts with zero changes made.
-  const powerup = await plugin.powerup.getPowerupByCode(ZOTERO_ITEM_POWERUP);
-  if (!powerup) {
-    const msg =
-      'Zotero Item powerup is not registered — reload the plugin (toggle it off/on in Settings → ' +
-      'Plugins → Build) and try again. No changes were made.';
-    log?.log('apply', `ERROR (precondition): ${msg}`);
-    // The caller (handleApply) surfaces apply errors via a toast, so don't double-toast here.
-    throw new Error(msg);
+  // PRECONDITION: the Zotero Item powerup MUST be registered, with its newest property, before we mutate
+  // ANYTHING (see `registeredPowerup`). The create/adopt phases used to throw on a missing powerup, but
+  // ONLY after the delete/update/push loops had already committed irreversibly (net data loss with
+  // nothing recreated). The caller (handleApply) toasts the error, so don't double-toast here.
+  let powerup: PluginRem;
+  try {
+    powerup = await registeredPowerup(plugin);
+  } catch (err) {
+    log?.log('apply', `ERROR (precondition): ${errMsg(err)}`);
+    throw err;
   }
+
+  // The papers of the preview are another library's when the settings changed since (review F3).
+  const { userId } = await readZoteroCreds(plugin, log);
+  if (userId !== ctx.userId) throw new Error('the Zotero User ID in the settings changed since the preview; run "Get from Zotero" again');
+
+  // Where the folds put the children of the copies they removed: a page may have moved from one Items to the other.
+  const movedTo = new Map<string, string>();
+  const CHANGED = 'it changed since the preview; run "Get from Zotero" again';
+  /** The page as it is now, if it is still the one the preview showed; else this throws, and it is left alone (review F8). */
+  const asPreviewed = async (then: PluginRem, key: string): Promise<PluginRem> => {
+    const now = await findRem(plugin, then._id);
+    if (!now) throw new Error("RemNote doesn't give this page just now");
+    const parent = movedTo.get(then.parent ?? '') ?? then.parent;
+    if (now.parent !== parent || (await remName(plugin, now)) !== (await remName(plugin, then)) || (await storedKey(now)) !== key)
+      throw new Error(CHANGED);
+    return now;
+  };
 
   // One timestamp for this whole run, written to the lastSyncedAt slot of every doc this Apply
   // writes (create/update/match/push) — so the on-page menu's "Sync (date)" label reflects a global
@@ -3056,16 +3562,31 @@ export async function applySyncPlan(
     else if (outcome === 'failed') statusTagFailed += 1;
   };
 
-  // Fold phase FIRST, and only for ticked rows: later writes then reference one canonical rem each.
-  // The lookup caches were filled while planning against the PRE-fold tree, so drop them — a cached
-  // entry could hand back a rem a fold just removed.
+  // Renames and folds FIRST, and only for ticked rows: later writes then find each document by its current
+  // name, and reference one canonical rem each. The lookup caches were filled while planning against the tree
+  // as it was, so drop them — a cached entry could hand back a rem a fold just removed.
+  let renamed = 0;
+  for (const r of selection.toRenameDocs ?? []) {
+    let ok = true;
+    try {
+      const now = await findRem(plugin, r.rem._id);
+      if (!now || now.parent !== r.rem.parent || (await remName(plugin, now)) !== r.from) throw new Error(CHANGED);
+      await now.setText([r.to]);
+      renamed += 1;
+      log?.log('apply', `  renamed the document "${r.from}" to "${r.to}".`);
+    } catch (err) {
+      ok = false;
+      log?.log('apply', `  RENAME FAILED "${r.from}" → "${r.to}": ${errMsg(err)}`);
+    }
+    onItemDone(r.id, ok);
+  }
   let folded = 0;
   let foldFailed = 0;
   if (selection.toFoldDuplicates.length > 0) {
     for (const dup of selection.toFoldDuplicates) {
       let ok = true;
       try {
-        await foldLookupDuplicate(plugin, dup, log);
+        await foldLookupDuplicate(plugin, dup, log, movedTo);
         folded += 1;
       } catch (err) {
         ok = false;
@@ -3075,20 +3596,39 @@ export async function applySyncPlan(
       onItemDone(dup.id, ok);
       await yieldToHost();
     }
-    ctx.lookupCache.clear();
-    ctx.childNameMaps.clear();
-    ctx.collectionRemByKey.clear();
-    ctx.collectionsBuilt = false;
     if (foldFailed) log?.log('apply', `folds: ${folded} done, ${foldFailed} failed.`);
   }
+  ctx.lookupCache.clear();
+  ctx.childNameMaps.clear();
+  ctx.collectionRemByKey.clear();
+  ctx.collectionsBuilt = false;
 
   let deleted = 0;
   let deleteFailed = 0;
   let delListed = 0;
+  // A paper may have been put back since the preview (R-018).
+  let inZotero = new Set<string>();
+  let notAsked = '';
+  if (selection.toDelete.some((d) => d.reason === 'missing-from-zotero')) {
+    try {
+      inZotero = await topItemKeys(plugin, log);
+    } catch (err) {
+      notAsked = errMsg(err);
+    }
+  }
   for (const entry of selection.toDelete) {
     let ok = true;
     try {
-      await removeRemDeep(entry.rem, SAFE_DELETE_SUBTREE, log, `"${entry.name || '(untitled)'}"`);
+      const page = await asPreviewed(entry.rem, entry.key);
+      if ((await contentMark(page)) !== entry.mark) throw new Error(CHANGED);
+      if (entry.reason === 'missing-from-zotero' && notAsked) throw new Error(`can't tell whether its paper is still gone — ${notAsked}`);
+      if (entry.reason === 'missing-from-zotero' && inZotero.has(entry.key)) throw new Error('its paper is in Zotero again');
+      if (entry.reason === 'duplicate-key') {
+        const kept = entry.keptId ? await findRem(plugin, entry.keptId) : undefined;
+        if (!kept || (await storedKey(kept)) !== entry.key) throw new Error('the page to keep for this paper is not there');
+      }
+      await removeRemDeep(page, SAFE_DELETE_SUBTREE, log, `"${entry.name || '(untitled)'}"`);
+      ctx.missingPages?.delete(page._id);
       deleted += 1;
       if (delListed < LOG_LIST_CAP) {
         log?.log('apply', `  deleted "${entry.name || '(untitled)'}" (${entry.reason}).`);
@@ -3113,7 +3653,12 @@ export async function applySyncPlan(
   let updateFailed = 0;
   for (const sel of selection.toUpdate) {
     let ok = true;
+    const setVersion = (v: string) => sel.entry.rem.setPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.version, [v]);
     try {
+      if ((await storedKey(sel.entry.rem)) !== sel.entry.item.key) throw new Error(CHANGED);
+      // A change the next preview wouldn't look for by itself: version 0 until all of them are written, so that one
+      // left unticked, or a run cut short, is offered again (review F17).
+      if (ctx.openChanges?.has(sel.entry.rem._id)) await setVersion('0');
       const meta = extractMetadata(sel.entry.item, ctx.meta);
       const { status, statusFilled } = await writeItemSlots(plugin, ctx, sel.entry.rem, meta, { fields: sel.fields }, log);
       // `name` isn't a powerup slot — reconcile the doc title to the REAL Zotero citekey via setText.
@@ -3122,8 +3667,8 @@ export async function applySyncPlan(
         const realKey = sel.entry.item.data.citationKey?.trim();
         if (realKey) await sel.entry.rem.setText([realKey]);
       }
-      // Only advance the stored version if every changed field was applied; otherwise leave
-      // it so the un-applied fields resurface on the next sync.
+      // Only advance the stored version if every changed field was applied; otherwise the
+      // un-applied fields resurface on the next sync.
       const allApplied = sel.entry.changes.every((c) => sel.fields.has(c.field));
       let version = sel.entry.item.version;
       // A Status filled just now goes to Zotero as a tag, as on create (R-006) — unless this run
@@ -3136,13 +3681,14 @@ export async function applySyncPlan(
         fillAwaitingPush.set(sel.entry.rem._id, { item: sel.entry.item, status, storeVersion: allApplied });
       }
       if (allApplied) {
-        await sel.entry.rem.setPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.version, [String(version)]);
+        await setVersion(String(version));
+        ctx.openChanges?.delete(sel.entry.rem._id);
       }
       await stampSynced(sel.entry.rem);
       updated += 1;
       log?.log(
         'apply',
-        `  updated "${sel.entry.name}" — ${[...sel.fields].join(', ')}${allApplied ? '' : ' (partial; version kept)'}.`
+        `  updated "${sel.entry.name}" — ${[...sel.fields].join(', ')}${allApplied ? '' : ' (partial; the rest is offered again)'}.`
       );
     } catch (err) {
       ok = false;
@@ -3158,6 +3704,7 @@ export async function applySyncPlan(
   // showed — or that set without the Status fill, when the fill wasn't made (its row unticked). Anything
   // else — a row changed since the preview, a read that fails now, a preview that misread — is not sent: ❌,
   // and the paper is looked at again next run against its old baseline (review of v0.6.4, findings 1, 3, 5).
+  // It takes away only the tags its row named: without the fill, Zotero's own "In Progress" stays (review F15).
   ctx.pushRefCache = new Map(); // tag and status names as they are now
   const recheck = new Map<string, number>(ctx.pushHeld ?? []);
   const sameSet = (a: string[], b: string[]): boolean => asSortedSet(a.join('\n')) === asSortedSet(b.join('\n'));
@@ -3174,11 +3721,15 @@ export async function applySyncPlan(
         throw new Error(
           `not sent — its Status, Rating or Tags changed since the preview (now [${now.tags.join(', ')}]); run Get from Zotero again`
         );
-      const newVersion = await pushItemTags(plugin, entry.itemKey, entry.itemVersion, now.tags, log);
-      await entry.rem.setPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.version, [String(newVersion)]);
+      const send = [...now.tags, ...tagsRemoved(now.tags, entry.zoteroTags).filter((t) => !entry.removes.includes(t))];
+      const newVersion = await pushItemTags(plugin, entry.itemKey, entry.itemVersion, send, log);
+      // With a change of the paper left unwritten, version 0 stays, and the next preview offers it again (review F17).
+      const version = ctx.openChanges?.has(entry.rem._id) ? 0 : newVersion;
+      await entry.rem.setPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.version, [String(version)]);
       await stampSynced(entry.rem);
+      if (!entry.unread) recheck.delete(entry.rem._id);
       pushed += 1;
-      log?.log('apply', `  pushed tags for "${entry.name}" → [${now.tags.join(', ')}].`);
+      log?.log('apply', `  pushed tags for "${entry.name}" → [${send.join(', ')}].`);
     } catch (err) {
       ok = false;
       pushFailed += 1;
@@ -3230,10 +3781,19 @@ export async function applySyncPlan(
   if (noteCreates.length > 0) {
     let results: NoteCreateResult[];
     try {
-      results = await createChildNotes(
-        plugin,
-        noteCreates.map((e) => ({ parentItem: e.itemKey, note: e.html })),
-        log
+      // A paper may have got its note since the preview, from its page's own Sync or on another device: that
+      // one is not doubled (review F13).
+      const { notes: since } = await fetchAllNotes(plugin, log, undefined, undefined, ctx.notesVersion);
+      const has = new Set<NotePushEntry>();
+      for (const e of noteCreates) if (await ownNote(plugin, e.rem, since.filter((n) => n.parentItem === e.itemKey))) has.add(e);
+      const toMake = noteCreates.filter((e) => !has.has(e));
+      const made = toMake.length
+        ? await createChildNotes(plugin, toMake.map((e) => ({ parentItem: e.itemKey, note: e.html })), log)
+        : [];
+      results = noteCreates.map((e) =>
+        has.has(e)
+          ? { ok: false, error: 'Zotero has got its note since the preview — run "Get from Zotero" again' }
+          : made[toMake.indexOf(e)]
       );
     } catch (err) {
       // A whole-call failure (e.g. missing credentials) fails every entry rather than throwing —
@@ -3306,6 +3866,8 @@ export async function applySyncPlan(
     for (const entry of selection.toMatch) {
       let ok = true;
       try {
+        // Still that page, with that name and no other key by now (review F8, R-019).
+        await asPreviewed(entry.rem, entry.resume ? entry.item.key : '');
         // The same steps as a create, Incremental Everything enrolment included (mo, 2026-11-05).
         countStatusTag(await finishItemDoc(plugin, ctx, entry.rem, entry.item, powerup, syncedAt, log));
         matched += 1;
@@ -3330,6 +3892,16 @@ export async function applySyncPlan(
   if (selection.toCreate.length > 0) {
     const parent = await ensureItemsParent(plugin);
     log?.log('apply', `"Zotero / Items" parent ready (id=${parent._id}).`);
+    // Pages the preview didn't see: made since, or left out of the list it read. No paper gets a second one (review F6).
+    const keysNow = new Set<string>();
+    const namesNow = new Set<string>();
+    for (const doc of await findItemsDocs(plugin))
+      for (const page of await doc.getChildrenRem()) {
+        if (ctx.seenPages?.has(page._id)) continue;
+        const key = await storedKey(page);
+        if (key) keysNow.add(key);
+        else namesNow.add(await remName(plugin, page));
+      }
     // `powerup` is verified non-null by the precondition at the top of applySyncPlan.
 
     // Successful creations are summarized (not logged per-item) to keep large runs readable;
@@ -3337,6 +3909,8 @@ export async function applySyncPlan(
     for (const entry of selection.toCreate) {
       let ok = true;
       try {
+        if (keysNow.has(entry.key) || namesNow.has(entry.item.data.citationKey?.trim() || entry.name))
+          throw new Error('a page for this paper has turned up since the preview; run "Get from Zotero" again');
         // entry.name === displayName(entry.item) and entry.key === entry.item.key (computeSyncPlan),
         // so the shared createItemDoc reproduces the previous inline create exactly.
         const { statusTag } = await createItemDoc(plugin, ctx, entry.item, parent, powerup, syncedAt, log);
@@ -3357,25 +3931,40 @@ export async function applySyncPlan(
   // did write to the libraries, and re-detection of any failed item would need a fresh edit.
   // Papers whose tag push was held back or not sent keep the baseline they were judged against, so the next
   // run still sees their edit although lastSync moves now (review of v0.6.4, finding 3). Written first: if it
-  // fails, lastSync is not moved either.
-  await plugin.storage.setSynced(STORAGE.pushRecheck, Object.fromEntries(recheck));
-  if (recheck.size) log?.log('apply', `${recheck.size} paper(s) kept to look at again for the tag push next run.`);
-  await plugin.storage.setSynced(STORAGE.lastSync, Date.now());
-  log?.log('apply', 'Stamped last-sync time (gates Remnote → Zotero push on the next run).');
+  // fails, lastSync is not moved either, and the next run looks at everything this one did again. It is no reason to
+  // call the whole run failed: applying it a second time would make every page twice (review F14).
+  const saveTimes = async (): Promise<void> => {
+    // One the on-page Sync added since the preview stays.
+    for (const [id, at] of await readPushRecheck(plugin)) if (!ctx.pushRecheck?.has(id) && !recheck.has(id)) recheck.set(id, at);
+    await plugin.storage.setSynced(STORAGE.pushRecheck, Object.fromEntries(recheck));
+    // From now on the pages belong to this library — unless another one's are left among them (review F3).
+    if (ctx.libraryId !== ctx.userId && !ctx.missingPages?.size) await plugin.storage.setSynced(STORAGE.library, ctx.userId);
+    await plugin.storage.setSynced(STORAGE.lastSync, Date.now());
+  };
+  let notSaved: string | undefined;
+  try {
+    await saveTimes().catch(saveTimes);
+    if (recheck.size) log?.log('apply', `${recheck.size} paper(s) kept to look at again for the tag push next run.`);
+    log?.log('apply', 'Stamped last-sync time (gates Remnote → Zotero push on the next run).');
+  } catch (err) {
+    notSaved = errMsg(err);
+    log?.log('apply', `ERROR: the time of this sync could not be saved: ${notSaved}`);
+  }
 
   log?.log(
     'apply',
     `Finished. Created ${created} (${createFailed} failed), updated ${updated} (${updateFailed} failed), matched ${matched} (${matchFailed} failed), pushed ${pushed} (${pushFailed} failed), deleted ${deleted} (${deleteFailed} failed), status tag-backs ${statusTagged} (${statusTagFailed} failed).`
   );
-  return { folded, created, updated, matched, pushed, notesPushed, notesTrashed, deleted };
+  return { renamed, folded, created, updated, matched, pushed, notesPushed, notesTrashed, deleted, notSaved };
 }
 
 // ───────────────────────── Single-item sync (on-page menu) ─────────────────────────
 
 /** Outcome of a one-item Sync (the on-page menu's Sync button). */
 export interface SingleSyncResult {
-  /** 'synced' = ran OK; 'missing-key' = no key stored; 'not-found' = HTTP 404 (gone from Zotero). */
-  status: 'synced' | 'missing-key' | 'not-found';
+  /** 'synced' = ran OK; 'missing-key' = no key stored; 'not-found' = HTTP 404 (gone from Zotero); 'busy' = another
+   *  pane is syncing it. */
+  status: 'synced' | 'missing-key' | 'not-found' | 'busy';
   /** The doc's (post-sync) display name, for the toast. */
   name: string;
   /** Names of the metadata fields rewritten from Zotero this run (incl. a 'name' reconcile, and 'status'
@@ -3422,7 +4011,27 @@ export async function syncSingleItem(
       message: `"${name || 'This item'}" has no Zotero key — can't sync it.`,
     };
   }
+  // Two panes showing this page would each make its note in Zotero (review F13).
+  return (
+    (await onlyOnce(plugin, `sync:${key}`, () => syncPage(plugin, rem, ctx, name, key, log))) ?? {
+      status: 'busy',
+      name,
+      pulled: [],
+      pushed: null,
+      message: `"${name}" is being synced in another pane.`,
+    }
+  );
+}
 
+/** What `syncSingleItem` does once it knows which paper the page is. */
+async function syncPage(
+  plugin: RNPlugin,
+  rem: PluginRem,
+  ctx: SyncContext,
+  name: string,
+  key: string,
+  log?: SyncLog
+): Promise<SingleSyncResult> {
   const item = await fetchItemByKey(plugin, key, log);
   if (!item) {
     return {
@@ -3438,9 +4047,7 @@ export async function syncSingleItem(
   // match would, and stop there. The replace-exactly tag push below would drop the Zotero-side tags a
   // first sync only ever adds to (R-006).
   if (!(await readSlotStrict(rem, SLOTS.version))) {
-    const powerup = await plugin.powerup.getPowerupByCode(ZOTERO_ITEM_POWERUP);
-    if (!powerup) throw new Error('Zotero Item powerup is not registered — reload the plugin.');
-    await finishItemDoc(plugin, ctx, rem, item, powerup, Date.now(), log);
+    await finishItemDoc(plugin, ctx, rem, item, await registeredPowerup(plugin), Date.now(), log);
     const message = `Finished setting up "${name}" — an earlier sync had stopped partway.`;
     log?.log('apply', message);
     return { status: 'synced', name, pulled: [], pushed: null, message };
@@ -3450,6 +4057,8 @@ export async function syncSingleItem(
   const meta = extractMetadata(item, ctx.meta);
   const changes = await diffItem(plugin, ctx, rem, meta);
   const pulledFields = new Set<UpdatableField>(changes.map((c) => c.field));
+  // If this stops halfway, the next library sync compares the paper again (review F17).
+  if (changes.some((c) => !ALWAYS_COMPARED.has(c.field))) await rem.setPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.version, ['0']);
   if (pulledFields.size > 0) await writeItemSlots(plugin, ctx, rem, meta, { fields: pulledFields }, log);
   // Reconcile the doc name to the REAL Zotero/BBT citation key only (same rule as the global sync —
   // a generated citekey names new docs but must never rename an existing title-named doc).
@@ -3473,11 +4082,21 @@ export async function syncSingleItem(
   let pushed: string[] | null = null;
   let version = item.version;
   const tagsHeldWhy = !desired.ok ? desired.why : unresolvedHold(desired, currentTags) ?? '';
+  const unread = desired.ok && !tagsHeldWhy ? desired.unresolved.length : 0;
   if (tagsHeldWhy) {
     log?.log('apply', `  tags not sent to Zotero — ${tagsHeldWhy}.`);
   } else if (desired.ok && asSortedSet(desired.tags.join('\n')) !== asSortedSet(currentTags.join('\n'))) {
     version = await pushItemTags(plugin, key, item.version, desired.tags, log);
     pushed = desired.tags;
+  }
+  // What wasn't sent: the next library sync looks at this paper whatever its dates say (review F36).
+  if (tagsHeldWhy || unread) {
+    try {
+      const all = await readPushRecheck(plugin);
+      await plugin.storage.setSynced(STORAGE.pushRecheck, { ...Object.fromEntries(all), [rem._id]: 1 });
+    } catch (err) {
+      log?.log('apply', `  could not note this paper for the next library sync: ${errMsg(err)}.`);
+    }
   }
 
   // NOTES: Remnote → Zotero, one-way. Unlike the bulk sync this pushes UNCONDITIONALLY rather
@@ -3485,37 +4104,32 @@ export async function syncSingleItem(
   // escape hatch for the bulk path's one blind spot (a formatting-only edit, e.g. ticking a todo,
   // changes no text and so does not move the cheap hash). One item = one extra request.
   let notesPushed = false;
-  let notesHeld = 0;
-  let notesHeldWhy = '';
+  let notesProblem = '';
   try {
     // Hash from the CHEAP pass so the marker stays comparable with computeSyncPlan's probe —
     // otherwise the per-item Sync stamps a rich-pass hash the bulk detector can never match, and
     // the item re-stages on every subsequent preview.
     const probe = await buildNoteForDoc(plugin, ctx, rem, wantName, false, undefined, item.data.abstractNote);
-    const built = await buildNoteForDoc(plugin, ctx, rem, wantName, true, probe?.hash, item.data.abstractNote);
-    const heldBuild = (probe?.unresolved ?? 0) >= (built?.unresolved ?? 0) ? probe : built;
-    notesHeld = heldBuild?.unresolved ?? 0;
-    if (heldBuild && notesHeld) {
+    const built = await buildNoteForDoc(plugin, ctx, rem, wantName, true, probe, item.data.abstractNote);
+    const held = [probe, built].find((b) => b?.unresolved) ?? (probe && !built ? { ...probe, unresolved: 1, differs: true } : null);
+    if (held) {
       // Unconditional push or not, never overwrite the Zotero note with a read that lost lines (R-034).
-      notesHeldWhy = heldBackWhy(heldBuild);
-      log?.log('apply', `  notes held back — ${notesHeldWhy}.`);
+      notesProblem = `held back the notes (${heldBackWhy(held)} — try again in a minute)`;
+    } else if (built?.tooLong) {
+      notesProblem = `did not send the notes (${built.html.length} characters are too many for a Zotero note)`;
     } else if (built && !built.empty) {
-      if (built.tooLong) {
-        log?.log('apply', `  notes skipped — ${built.html.length} chars exceeds Zotero's limit.`);
-      } else {
-        // Only ever replace a note WE wrote (marker-bearing); hand-written notes are untouched.
-        const existing = (await fetchItemChildNotes(plugin, key, log)).find((n) =>
-          extractNoteHash(n.note)
-        );
-        if (existing) await pushNoteHtml(plugin, existing.key, existing.version, built.html, log);
-        else await createChildNote(plugin, key, built.html, log);
-        notesPushed = true;
-      }
+      // Only ever replace a note WE wrote (marker-bearing); hand-written notes are untouched.
+      const existing = await ownNote(plugin, rem, await fetchItemChildNotes(plugin, key, log));
+      if (existing) await pushNoteHtml(plugin, existing.key, existing.version, built.html, log);
+      else await createChildNote(plugin, key, built.html, log);
+      notesPushed = true;
     }
   } catch (err) {
-    // A notes failure must not abort the sync — slots and version are still worth stamping.
-    log?.log('apply', `  notes push failed for "${wantName}": ${errMsg(err)}`);
+    // A notes failure must not abort the sync — slots and version are still worth stamping. It is told, though:
+    // until 2026-12-25 the toast said "already up to date" (review F18).
+    notesProblem = `could not send the notes (${errMsg(err)})`;
   }
+  if (notesProblem) log?.log('apply', `  ${notesProblem}.`);
 
   // Stamp the post-sync version (so the next library sync won't re-diff) + this doc's last-sync
   // time (per-doc slot → powers the menu's "Sync · <date>"; no central map to bloat).
@@ -3523,15 +4137,13 @@ export async function syncSingleItem(
   await rem.setPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.lastSyncedAt, [String(Date.now())]);
 
   const parts: string[] = [];
-  if (pulled.length) parts.push(`refreshed ${pulled.join(', ')}`);
+  if (pulled.length) parts.push(`refreshed ${pulled.map((f) => fieldLabel(f as UpdatableField)).join(', ')}`);
   if (statusFilled) parts.push(`set the empty Status to ${DEFAULT_STATUS}`);
   if (pushed) parts.push(`pushed ${pushed.length} tag${pushed.length === 1 ? '' : 's'} to Zotero`);
   if (tagsHeldWhy) parts.push(`did not send the tags to Zotero (${tagsHeldWhy})`);
+  if (unread) parts.push(`left out ${unread} tag${unread === 1 ? '' : 's'} RemNote can't read just now`);
   if (notesPushed) parts.push('pushed notes to Zotero');
-  if (notesHeld)
-    parts.push(
-      `held back the notes (${notesHeldWhy || 'part of the doc could not be read'} — try again in a minute)`
-    );
+  if (notesProblem) parts.push(notesProblem);
   const message = parts.length
     ? `Synced "${wantName}" — ${parts.join(', ')}.`
     : `"${wantName}" is already up to date.`;
@@ -3562,13 +4174,17 @@ export interface AddRelatedResult {
 }
 
 /** The pages in Items by this name. Goes through Items' own list: RemNote's `findByName` goes by a stored key,
- *  and can miss a page that was moved right after it was named, as `createItemDoc` does. */
-async function pagesNamed(plugin: RNPlugin, items: PluginRem, name: string): Promise<PluginRem[]> {
-  const named: PluginRem[] = [];
-  for (const page of await items.getChildrenRem()) {
-    if ((await textOf(plugin, page.text)).trim() === name && !(await isStructuralRem(page))) named.push(page);
+ *  and can miss a page that was moved right after it was named, as `createItemDoc` does. It is asked as well, since
+ *  RemNote leaves out of a list any rem whose read failed (review F6). */
+async function pagesNamed(plugin: RNPlugin, name: string): Promise<PluginRem[]> {
+  const named = new Map<string, PluginRem>();
+  for (const items of await findItemsDocs(plugin)) {
+    const byName = await plugin.rem.findByName([name], items._id);
+    for (const page of [...(await items.getChildrenRem()), ...(byName?.parent === items._id ? [byName] : [])]) {
+      if ((await textOf(plugin, page.text)).trim() === name && !(await isStructuralRem(page))) named.set(page._id, page);
+    }
   }
-  return named;
+  return [...named.values()].sort(byAge);
 }
 
 /**
@@ -3582,10 +4198,12 @@ async function pagesNamed(plugin: RNPlugin, items: PluginRem, name: string): Pro
  *      (`createItemDoc`) to make the `Zotero/Items` doc — or link the page that is already there under the
  *      item's name but has no Zotero key, as the sync's Will match does.
  *
+ * One pane at a time adds a paper (`onlyOnce`, review F20).
+ *
  * Requires a DOI (Citoid is DOI-keyed). Returns `{ok:false, message}` for every failure (no DOI, RemNote or
- * Zotero not answering, Citoid 404, Zotero create failure, read-back miss, powerup not registered), so the UI
- * can toast a single clear message; it throws only what a lower layer has toasted already (missing
- * credentials, an item that can't be fetched). Does NOT touch the global push baseline.
+ * Zotero not answering, Citoid 404, Zotero create failure, read-back miss), so the UI can toast a single
+ * clear message; it throws only when the plugin needs a reload, and what a lower layer has toasted already
+ * (missing credentials, an item that can't be fetched). Does NOT touch the global push baseline.
  */
 export async function addRelatedItem(
   plugin: RNPlugin,
@@ -3596,8 +4214,25 @@ export async function addRelatedItem(
 ): Promise<AddRelatedResult> {
   log?.section('Add related item');
   const title = paper.title || 'This paper';
-  if (!paper.doi?.trim()) return { ok: false, message: `"${title}" has no DOI — can't add it automatically.` };
+  const doi = paper.doi?.trim();
+  if (!doi) return { ok: false, message: `"${title}" has no DOI — can't add it automatically.` };
+  return (
+    (await onlyOnce(plugin, `add:${normalizeDoi(doi)}`, () => addPaper(plugin, { doi, title: paper.title }, title, ctx, opts, log))) ?? {
+      ok: false,
+      message: `"${title}" is being added in another pane.`,
+    }
+  );
+}
 
+/** What `addRelatedItem` does, one pane at a time. */
+async function addPaper(
+  plugin: RNPlugin,
+  paper: { doi: string; title?: string },
+  title: string,
+  ctx: SyncContext,
+  opts: AddRelatedOpts,
+  log?: SyncLog
+): Promise<AddRelatedResult> {
   // 0) Is it in the library? Asked now: the list it was picked from may be older than its page, or drawn
   //    before RemNote gave the whole library.
   const library = await readLibrary(plugin);
@@ -3618,24 +4253,53 @@ export async function addRelatedItem(
       message: `RemNote didn't give your page "${unknown.name}" just now, and it may be this paper, so "${title}" was not added. Try again in a moment.`,
     };
   }
-  const powerup = await plugin.powerup.getPowerupByCode(ZOTERO_ITEM_POWERUP);
-  if (!powerup) return { ok: false, message: 'The Zotero Item powerup is not registered, so nothing was added — reload the plugin.' };
+  const powerup = await registeredPowerup(plugin);
 
-  //    … or in Zotero? The papers whose DOI RemNote didn't give are asked for by key.
-  let item: ZoteroItem | null;
-  try {
-    item = await findZoteroItemByDoi(plugin, paper.doi, log, paper.title, library.unread.map((p) => p.key));
-  } catch (err) {
+  //    … or in Zotero? Looked for by its words, and among the papers whose DOI no page tells: those without a page,
+  //    and those whose DOI RemNote didn't give.
+  const notChecked = (err: unknown): AddRelatedResult => {
     if ((err as { toasted?: boolean }).toasted) throw err;
     return { ok: false, message: `Couldn't check whether "${title}" is in Zotero already (${errMsg(err)}), so it was not added. Try again in a moment.` };
+  };
+  let item: ZoteroItem | null;
+  try {
+    item = await findZoteroItemByDoi(plugin, paper.doi, log, paper.title, {
+      keys: library.unread.map((p) => p.key),
+      hasPage: (key) => library.byKey.has(key),
+    });
+  } catch (err) {
+    return notChecked(err);
+  }
+
+  let data: CitoidItem | undefined;
+  if (!item) {
+    // 1) Citoid. It knows the paper better than the row did, so it is looked for once more by its title, first
+    //    author and year before anything is made (review F19).
+    try {
+      data = await fetchCitoidItem(paper.doi, log);
+    } catch (err) {
+      return {
+        ok: false,
+        message: (err as { notFound?: boolean }).notFound
+          ? `Couldn't find metadata for DOI ${paper.doi} (Citoid) — "${title}" not added.`
+          : `Couldn't add "${title}" to Zotero: ${errMsg(err)}`,
+      };
+    }
+    const first = data.creators?.[0];
+    try {
+      item = await findZoteroItemByDoi(plugin, paper.doi, log, String(data.title ?? ''), {
+        authorYear: `${first?.lastName ?? first?.name ?? ''} ${/\d{4}/.exec(String(data.date ?? ''))?.[0] ?? ''}`.trim(),
+      });
+    } catch (err) {
+      return notChecked(err);
+    }
   }
   const adopted = !!item;
 
-  if (!item) {
-    // 1 + 2) Citoid → Zotero create.
+  if (!item && data) {
+    // 2) Zotero create.
     let key: string;
     try {
-      const data = await fetchCitoidItem(paper.doi, log);
       if (opts.collectionKeys?.length) data.collections = opts.collectionKeys;
       const [r] = await createZoteroItems(plugin, [data], log);
       if (!r?.ok || !r.key) {
@@ -3643,13 +4307,7 @@ export async function addRelatedItem(
       }
       key = r.key;
     } catch (err) {
-      const e = err as Error & { notFound?: boolean };
-      return {
-        ok: false,
-        message: e.notFound
-          ? `Couldn't find metadata for DOI ${paper.doi} (Citoid) — "${title}" not added.`
-          : `Couldn't add "${title}" to Zotero: ${errMsg(err)}`,
-      };
+      return { ok: false, message: `Couldn't add "${title}" to Zotero: ${errMsg(err)}` };
     }
 
     // 3) Re-fetch the created item in full (version, parsedDate, tags) — fetchItemByKey is
@@ -3667,6 +4325,7 @@ export async function addRelatedItem(
       };
     }
   }
+  if (!item) return { ok: false, message: `Couldn't add "${title}" to Zotero.` };
 
   // Its page, if it has one: by its key (RemNote didn't give the page's DOI), or by its name. A page by that name
   // without a key is one made by hand or by a citation picker, or by an Add cut short: it becomes the
@@ -3674,10 +4333,10 @@ export async function addRelatedItem(
   let existing = library.byKey.get(item.key);
   let unlinked: PluginRem | undefined;
   try {
-    for (const page of existing ? [] : await pagesNamed(plugin, library.items, displayName(item))) {
+    for (const page of existing ? [] : await pagesNamed(plugin, displayName(item))) {
       const key = await storedKey(page);
       if (key === item.key) existing = page._id;
-      else if (!key && !(unlinked && unlinked.createdAt <= page.createdAt)) unlinked = page;
+      else if (!key) unlinked ??= page; // oldest first
     }
   } catch (err) {
     return {
@@ -3701,7 +4360,8 @@ export async function addRelatedItem(
   // If the item ALREADY existed in Zotero (adopted) and we have target collection(s) — from the
   // chevron picker or the host item — file it into them server-side (ADDITIVE union; never removes
   // its existing collections), then re-fetch so the doc's Collection(s) slot reflects the add.
-  // Otherwise the picked collection would be a silent no-op for adopted items. Non-fatal on failure.
+  // Otherwise the picked collection would be a silent no-op for adopted items. Non-fatal on failure, and said.
+  let notFiled = '';
   if (adopted && opts.collectionKeys?.length) {
     const have = new Set(item.data.collections ?? []);
     const missing = opts.collectionKeys.filter((c) => !have.has(c));
@@ -3712,6 +4372,7 @@ export async function addRelatedItem(
         if (refreshed) item = refreshed;
       } catch (err) {
         log?.log('apply', `Couldn't file existing item ${item.key} into the picked collection(s): ${errMsg(err)}`);
+        notFiled = ` It could not be filed in the collection, though: ${errMsg(err)}`;
       }
     }
   }
@@ -3728,13 +4389,14 @@ export async function addRelatedItem(
       remId: rem._id,
       key: item.key,
       outcome: adopted ? 'adopted' : 'created',
-      message: unlinked
-        ? adopted
-          ? `"${name}" is already in Zotero and had a page in Remnote — linked the two.`
-          : `Added "${name}" to Zotero and linked it to the page it had in Remnote.`
-        : adopted
-        ? `"${name}" is already in Zotero — linked it into Remnote.`
-        : `Added "${name}" to Zotero and Remnote.`,
+      message:
+        (unlinked
+          ? adopted
+            ? `"${name}" is already in Zotero and had a page in Remnote — linked the two.`
+            : `Added "${name}" to Zotero and linked it to the page it had in Remnote.`
+          : adopted
+          ? `"${name}" is already in Zotero — linked it into Remnote.`
+          : `Added "${name}" to Zotero and Remnote.`) + notFiled,
     };
   } catch (err) {
     return {

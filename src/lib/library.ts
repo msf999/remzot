@@ -13,29 +13,64 @@ import type { PluginRem, RNPlugin, RichTextInterface } from '@remnote/plugin-sdk
 import { HIERARCHY, SLOTS, ZOTERO_ITEM_POWERUP } from './consts';
 import { safeRichTextToString } from './notes';
 
-/** Normalize a DOI for matching: lowercase, without the ways it is written around it ("https://doi.org/…",
- *  "doi.org/…", "doi: …") and without slashes or full stops at its end. */
-export function normalizeDoi(raw: string | undefined | null): string {
-  if (!raw) return '';
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/^doi:\s*/, '')
-    .replace(/^(https?:\/\/)?((www|dx)\.)?doi\.org\//, '')
-    .replace(/[/.]+$/, '');
+/** A DOI without the ways it is written around it ("https://doi.org/…", "doi.org/…", "doi: …"), its case kept. */
+export function bareDoi(raw: string | undefined | null): string {
+  const doi = (raw ?? '').trim().replace(/^doi:\s*/i, '');
+  const address = /^(https?:\/\/)?((www|dx)\.)?doi\.org\//i.exec(doi);
+  if (!address) return doi;
+  const rest = doi.slice(address[0].length).trim();
+  try {
+    return decodeURIComponent(rest); // an address may write "<" as "%3C"
+  } catch {
+    return rest;
+  }
 }
 
-/** Find the existing `Items` Rem without creating anything; undefined if absent — or not found yet: in the
- *  first seconds after RemNote starts, `findByName` finds nothing. */
-export async function findItemsParent(plugin: RNPlugin): Promise<PluginRem | undefined> {
-  const root = await plugin.rem.findByName([HIERARCHY.root], null);
-  if (!root) return undefined;
-  return (await plugin.rem.findByName([HIERARCHY.items], root._id)) ?? undefined;
-}
+/** Normalize a DOI for matching: bare, lowercase, without slashes or full stops at its end. */
+export const normalizeDoi = (raw: string | undefined | null): string =>
+  bareDoi(raw).toLowerCase().replace(/[/.]+$/, '');
+
+/** A DOI's address. Only what would end or alter an address is encoded, so an ordinary DOI's stays as it always was. */
+export const doiUrl = (doi: string): string => `https://doi.org/${doi.replace(/[%#?\s]/g, (c) => encodeURIComponent(c))}`;
 
 /** Rich text as plain text; asks RemNote only when there is more in it than plain strings. */
 export const textOf = async (plugin: RNPlugin, rt: RichTextInterface | undefined): Promise<string> =>
   (rt ?? []).every((el) => typeof el === 'string') ? (rt ?? []).join('') : safeRichTextToString(plugin, rt);
+
+/**
+ * The top-level "Zotero" document; undefined if absent — or not found yet: in the first seconds after RemNote
+ * starts, `findByName` finds nothing. RemNote goes by a stored name key, which a rem moved right after it was
+ * named can keep, so it may answer one that sits inside another document (CLAUDE.md, Gotchas). With that one
+ * for its root Remzot would make every paper again, so it stops there (R-072).
+ */
+export async function findRoot(plugin: RNPlugin): Promise<PluginRem | undefined> {
+  const root = await plugin.rem.findByName([HIERARCHY.root], null);
+  if (!root?.parent) return root ?? undefined;
+  const parent = await plugin.rem.findOne(root.parent);
+  throw new Error(
+    `RemNote gave Remzot a "${HIERARCHY.root}" inside "${await textOf(plugin, parent?.text)}" (id ${root._id}) instead of the top-level document. Rename that one, then try again.`
+  );
+}
+
+/** Oldest first; the id decides between two made in the same moment, so that every device picks the same one. */
+export const byAge = (a: PluginRem, b: PluginRem): number => a.createdAt - b.createdAt || (a._id < b._id ? -1 : 1);
+
+/**
+ * The `Items` documents under the root, oldest first; none if there is none, or none is found yet. There is one,
+ * and two for as long as a second device's copy hasn't been folded in: a sync then sees the papers of both
+ * (review F6). Makes nothing.
+ */
+export async function findItemsDocs(plugin: RNPlugin): Promise<PluginRem[]> {
+  const root = await findRoot(plugin);
+  if (!root) return [];
+  const docs = new Map<string, PluginRem>();
+  for (const child of await root.getChildrenRem())
+    if ((await textOf(plugin, child.text)).trim() === HIERARCHY.items) docs.set(child._id, child);
+  // RemNote leaves out of a list any rem whose read failed, so it is asked by name as well.
+  const named = await plugin.rem.findByName([HIERARCHY.items], root._id);
+  if (named?.parent === root._id && !docs.has(named._id)) docs.set(named._id, named);
+  return [...docs.values()].sort(byAge);
+}
 
 /** A paper's DOI as its page has it: '' when it has none, null when the property links to a rem RemNote
  *  doesn't give. (Asking again at once is no use: RemNote 1.30.6 looks for a rem on the disk only once, so a
@@ -53,7 +88,7 @@ export interface Library {
    *  the older: the sync keeps that one too. */
   byDoi: Map<string, string>;
   byKey: Map<string, string>;
-  /** Zotero › Items; undefined when RemNote didn't give it, or when there is none yet. */
+  /** Zotero › Items, the oldest if there are two; undefined when RemNote didn't give it, or when there is none yet. */
   items?: PluginRem;
   /** How many papers there are, and how many of them have a DOI (`unread` ones included). */
   papers: number;
@@ -109,10 +144,10 @@ async function read(plugin: RNPlugin): Promise<Library> {
   const library: Library = { byDoi: new Map(), byKey: new Map(), papers: 0, dois: 0, unread: [] };
   let listed: PluginRem[];
   try {
-    const items = await findItemsParent(plugin);
-    if (!items) return library;
-    listed = [...(await items.getChildrenRem())].sort((a, b) => a.createdAt - b.createdAt);
-    library.items = items;
+    const docs = await findItemsDocs(plugin);
+    if (!docs.length) return library;
+    listed = (await Promise.all(docs.map((doc) => doc.getChildrenRem()))).flat().sort(byAge);
+    library.items = docs[0];
   } catch {
     return library;
   }

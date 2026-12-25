@@ -4,13 +4,14 @@ import {
   applySyncPlan,
   buildSyncContext,
   computeSyncPlan,
+  registeredPowerup,
   type EntryGroup,
   type DeleteReason,
   type SyncContext,
   type SyncPlan,
 } from '../lib/sync';
 import { fetchTopItems, isAbortError } from '../lib/zoteroApi';
-import { STORAGE } from '../lib/consts';
+import { fieldLabel, STORAGE } from '../lib/consts';
 import { SyncLog } from '../lib/log';
 
 const deleteReasonLabel = (reason: DeleteReason): string =>
@@ -166,7 +167,7 @@ export const ZoteroSync = () => {
         childCountLabel: `${e.changes.length} field${e.changes.length === 1 ? '' : 's'}`,
         children: e.changes.map((c) => ({
           id: `${e.id}:${c.field}`,
-          name: c.field,
+          name: fieldLabel(c.field),
           detail: `${c.fromDisplay} → ${c.toDisplay}`,
         })),
       }))
@@ -174,6 +175,16 @@ export const ZoteroSync = () => {
 
   const categories: Category[] = plan
     ? [
+        {
+          // Once per library: a document an earlier version named differently (R-071).
+          key: 'rename',
+          label: 'Will rename',
+          rows: plan.toRenameDocs.map((r) => ({
+            id: r.id,
+            name: `${r.from}  →  ${r.to}`,
+            detail: 'the document under Zotero; everything in it, and every link to it, stays',
+          })),
+        },
         {
           key: 'fold',
           label: 'Will fold duplicate lookup rems',
@@ -226,7 +237,8 @@ export const ZoteroSync = () => {
             detail:
               (e.tags.length ? e.tags.join(', ') : 'no tags') +
               (e.removes.length ? ` · removes ${e.removes.join(', ')}` : '') +
-              (e.byPropertyEdit ? ' · a property edit' : ''),
+              (e.byPropertyEdit ? ' · a property edit' : '') +
+              (e.unread ? ` · leaves out ${e.unread} tag${e.unread === 1 ? '' : 's'} RemNote can't read just now` : ''),
           })),
         },
         {
@@ -325,6 +337,7 @@ export const ZoteroSync = () => {
     setHasLog(true);
     log.log('run', 'Get from Zotero clicked — starting preview.');
     try {
+      await registeredPowerup(plugin); // before the download, not after it
       let reportedTotal = 0;
       const items = await fetchTopItems(plugin, log, (fetched, total) => {
         // The count is shown next to the progress bar, so keep the status text plain.
@@ -340,11 +353,12 @@ export const ZoteroSync = () => {
       const newPlan = await computeSyncPlan(plugin, items, ctx, log, { reportedTotal });
 
       const allIds = [
+        ...newPlan.toRenameDocs.map((r) => r.id),
         ...newPlan.toFoldDuplicates.map((d) => d.id),
-        ...newPlan.toCreate.map((e) => e.id),
-        ...newPlan.toDelete.map((e) => e.id),
         ...newPlan.toUpdate.flatMap((e) => e.changes.map((c) => `${e.id}:${c.field}`)),
-        ...newPlan.toMatch.map((e) => e.id),
+        // Unticked when they may follow from the wrong library, or from pages RemNote didn't give (review F3, F6).
+        ...(newPlan.suspect ? [] : [...newPlan.toCreate, ...newPlan.toMatch]).map((e) => e.id),
+        ...newPlan.toDelete.filter((e) => !newPlan.suspect || e.reason === 'duplicate-key').map((e) => e.id),
         // So are a suspicious run's tag pushes: many papers' properties didn't come back (R-064 review).
         ...(newPlan.tagPushesSuspect ? [] : newPlan.toPushTags.map((e) => e.id)),
         // A suspicious run's note pushes start unticked (R-034): applying them could overwrite
@@ -367,6 +381,20 @@ export const ZoteroSync = () => {
       const parts = [
         `Found ${items.length} items in Zotero — ${newPlan.alreadyPresent.length} already on Remnote, ${newPlan.toCreate.length} to create, ${newPlan.toUpdate.length} to update, ${newPlan.toMatch.length} to match, ${newPlan.toPushTags.length} to push to Zotero, ${newPlan.toPushNotes.length} note(s) to push, ${newPlan.toTrashNotes.length} note(s) to trash, ${newPlan.toFoldDuplicates.length} duplicate lookup rem(s) to fold, ${newPlan.toDelete.length} to delete.`,
       ];
+      if (newPlan.suspect) {
+        parts.push(
+          `${newPlan.suspect}. So what would be created, matched or deleted is left unticked: tick it only if you expected this. If not, check the settings, or wait a minute and click Get from Zotero again.`
+        );
+      }
+      for (const r of newPlan.toRenameDocs) parts.push(`The document "${r.from}" will be renamed "${r.to}".`);
+      const dateAddedOnly = newPlan.toUpdate.filter((e) =>
+        e.changes.every((c) => c.field === 'dateAdded' && c.fromDisplay === '(empty)')
+      ).length;
+      if (dateAddedOnly) {
+        parts.push(
+          `${dateAddedOnly} of the updates only fill the Date Added property, with the day each paper was added to Zotero. A one-time update.`
+        );
+      }
       const formatOnly = newPlan.toPushNotes.filter((e) => e.formatOnly).length;
       if (formatOnly) {
         parts.push(
@@ -385,7 +413,12 @@ export const ZoteroSync = () => {
       }
       if (newPlan.partialFetchSkippedDeletes) {
         parts.push(
-          `Fetched ${items.length} item(s) but Zotero reports ${reportedTotal || 'more'} — the fetch looks incomplete, so deletions of "missing" items were suppressed. Re-run once the full library loads.`
+          `Fetched ${items.length} item(s) but Zotero reports ${reportedTotal || 'more'} — the fetch looks incomplete, so deletions were suppressed, of papers that seem gone and of pages without a Zotero key. Re-run once the full library loads.`
+        );
+      }
+      if (newPlan.leftAlone) {
+        parts.push(
+          `${newPlan.leftAlone} page(s) or paper(s) left alone — it can't be told which belongs to which, or RemNote didn't give all of them; the Log says which and why.`
         );
       }
       if (newPlan.notesSuspect) {
@@ -395,6 +428,11 @@ export const ZoteroSync = () => {
       } else if (newPlan.notesHeldBack) {
         parts.push(
           `${newPlan.notesHeldBack} note(s) held back — part of their doc couldn't be read (RemNote still loading, or a link to a missing rem); the Log lists them.`
+        );
+      }
+      if (newPlan.notesTooLong) {
+        parts.push(
+          `${newPlan.notesTooLong} note(s) are longer than the 500,000 characters Zotero takes, so they can't be pushed; the Log lists them.`
         );
       }
       if (newPlan.tagPushesSuspect) {
@@ -417,9 +455,13 @@ export const ZoteroSync = () => {
           `${newPlan.tagPushesHeldBack} tag push(es) held back — their Status, Rating or Tags couldn't be read (RemNote still loading, or a property with two rows); the Log lists them.`
         );
       }
-      // ALL EIGHT categories, or the line contradicts itself: gated on only five of them, a preview
+      if (newPlan.tagsUnread) {
+        parts.push(`${newPlan.tagsUnread} paper(s) have a tag RemNote couldn't read just now; they are compared again next time.`);
+      }
+      // ALL NINE categories, or the line contradicts itself: gated on only five of them, a preview
       // whose sole staged work was note pushes or duplicate folds still claimed everything was in sync.
       if (
+        newPlan.toRenameDocs.length === 0 &&
         newPlan.toFoldDuplicates.length === 0 &&
         newPlan.toCreate.length === 0 &&
         newPlan.toUpdate.length === 0 &&
@@ -428,9 +470,15 @@ export const ZoteroSync = () => {
         newPlan.toPushNotes.length === 0 &&
         newPlan.toTrashNotes.length === 0 &&
         newPlan.toDelete.length === 0 &&
-        // …and nothing held back, or the line contradicts itself (review of v0.6.4, finding 6).
-        newPlan.tagPushesHeldBack === 0 &&
-        newPlan.notesHeldBack === 0
+        // …and nothing held back, left alone or suppressed: that wasn't compared (review of v0.6.4; F36).
+        !newPlan.tagPushesHeldBack &&
+        !newPlan.tagsUnread &&
+        !newPlan.notesHeldBack &&
+        !newPlan.notesTooLong &&
+        !newPlan.leftAlone &&
+        !newPlan.suspect &&
+        !newPlan.emptyLibrarySkippedDeletes &&
+        !newPlan.partialFetchSkippedDeletes
       ) {
         parts.push('Everything is already in sync.');
       }
@@ -466,7 +514,9 @@ export const ZoteroSync = () => {
     const toPushNotes = plan.toPushNotes.filter((e) => selected.has(e.id));
     const toTrashNotes = plan.toTrashNotes.filter((e) => selected.has(e.id));
     const toFoldDuplicates = plan.toFoldDuplicates.filter((d) => selected.has(d.id));
+    const toRenameDocs = plan.toRenameDocs.filter((r) => selected.has(r.id));
     const total =
+      toRenameDocs.length +
       toFoldDuplicates.length +
       toCreate.length +
       toUpdate.length +
@@ -486,17 +536,19 @@ export const ZoteroSync = () => {
     const log = logRef.current ?? new SyncLog();
     logRef.current = log;
     setHasLog(true);
+    let settled = 0;
     log.log(
       'run',
-      `Apply changes clicked — ${toCreate.length} create(s), ${toUpdate.length} update(s), ${toMatch.length} adoption(s), ${toFoldDuplicates.length} fold(s), ${toPushTags.length} push(es), ${toPushNotes.length} note push(es), ${toTrashNotes.length} note(s) to trash, ${toDelete.length} delete(s).`
+      `Apply changes clicked — ${toCreate.length} create(s), ${toUpdate.length} update(s), ${toMatch.length} adoption(s), ${toRenameDocs.length} rename(s), ${toFoldDuplicates.length} fold(s), ${toPushTags.length} push(es), ${toPushNotes.length} note push(es), ${toTrashNotes.length} note(s) to trash, ${toDelete.length} delete(s).`
     );
     try {
-      const { folded, created, updated, matched, pushed, notesPushed, notesTrashed, deleted } = await applySyncPlan(
+      const { renamed, folded, created, updated, matched, pushed, notesPushed, notesTrashed, deleted, notSaved } = await applySyncPlan(
         plugin,
-        { toFoldDuplicates, toCreate, toUpdate, toMatch, toPushTags, toPushNotes, toTrashNotes, toDelete },
+        { toRenameDocs, toFoldDuplicates, toCreate, toUpdate, toMatch, toPushTags, toPushNotes, toTrashNotes, toDelete },
         ctx,
         {
           onItemDone: (id, ok) => {
+            settled += 1;
             if (ok) setDone((prev) => new Set(prev).add(id));
             else setFailed((prev) => new Set(prev).add(id));
             setProgress((prev) => (prev ? { ...prev, completed: prev.completed + 1 } : prev));
@@ -504,23 +556,27 @@ export const ZoteroSync = () => {
         },
         log
       );
-      setApplied(true);
-      const okCount = folded + created + updated + matched + pushed + notesPushed + notesTrashed + deleted;
+      const okCount = renamed + folded + created + updated + matched + pushed + notesPushed + notesTrashed + deleted;
       const failCount = total - okCount;
       setStatus(
-        `Done. Folded ${folded}, created ${created}, updated ${updated}, matched ${matched}, pushed ${pushed}, ` +
-          `${notesPushed} note(s) pushed, ${notesTrashed} note(s) trashed, deleted ${deleted}.`
+        `Done. ${renamed ? `Renamed ${renamed}, folded` : 'Folded'} ${folded}, created ${created}, updated ${updated}, matched ${matched}, pushed ${pushed}, ` +
+          `${notesPushed} note(s) pushed, ${notesTrashed} note(s) trashed, deleted ${deleted}.` +
+          (notSaved ? ` The time of this sync could not be saved (${notSaved}), so the next one looks at these papers' tags again.` : '')
       );
       await plugin.app.toast(
         `Zotero sync applied — ${created} created, ${updated} updated, ${matched} matched, ` +
-          `${pushed} pushed, ${notesPushed} notes, ${notesTrashed} trashed, ${folded} folded, ${deleted} deleted${failCount > 0 ? `, ${failCount} failed` : ''}.`
+          `${pushed} pushed, ${notesPushed} notes, ${notesTrashed} trashed, ${folded} folded, ${renamed ? `${renamed} renamed, ` : ''}${deleted} deleted${failCount > 0 ? `, ${failCount} failed` : ''}.`
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       log.log('run', `ERROR during apply: ${message}`);
-      setStatus(`Error: ${message}`);
-      await plugin.app.toast(`Zotero sync failed: ${message}`);
+      setStatus(
+        `Error: ${message.replace(/[.\s]*$/, '.')}${settled ? ' What was done until then stays done; click Get from Zotero to see what is left.' : ''}`
+      );
+      if (!(err as { toasted?: boolean }).toasted) await plugin.app.toast(`Zotero sync failed: ${message}`);
     } finally {
+      // Also after an error: a second Apply of the same plan would repeat what the first had done (review F14).
+      setApplied(true);
       setBusy(false);
       setApplying(false);
     }
@@ -546,6 +602,7 @@ export const ZoteroSync = () => {
       plan.toPushNotes.filter((e) => selected.has(e.id)).length +
       plan.toTrashNotes.filter((e) => selected.has(e.id)).length +
       plan.toFoldDuplicates.filter((d) => selected.has(d.id)).length +
+      plan.toRenameDocs.filter((r) => selected.has(r.id)).length +
       plan.toUpdate.filter((e) => e.changes.some((c) => selected.has(`${e.id}:${c.field}`))).length
     : 0;
   const canApply = !busy && !applied && selectedCount > 0;
@@ -560,9 +617,9 @@ export const ZoteroSync = () => {
           <h1 className="text-2xl font-semibold">Zotero Sync</h1>
           <p className="text-sm rn-clr-content-secondary">
             Mirrors your Zotero library into Zotero/Items, matched by Zotero key. Metadata comes
-            in as properties; Status, Rating and Tags push back as Zotero tags. Docs with no live
-            key are deleted — those named by a citation key are adopted instead. Tick what you
-            want; nothing changes until you Apply.
+            in as properties; Status, Rating and Tags push back as Zotero tags, and your notes as a
+            Zotero note. Docs with no live key are deleted — those named by a citation key are
+            adopted instead. Tick what you want; nothing changes until you Apply.
           </p>
         </div>
         <button
