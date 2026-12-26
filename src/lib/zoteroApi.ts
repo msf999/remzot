@@ -376,9 +376,12 @@ interface WholeList<T> {
   entries: T[];
   /** The library's version at that moment, 0 when Zotero doesn't say. */
   version: number;
-  /** Entries Zotero lists but didn't hand over; normally 0. */
-  missing: number;
+  /** The keys of entries Zotero lists but didn't hand over; normally none. */
+  missing: string[];
 }
+
+/** Keys for a message: the first ten. */
+const someKeys = (keys: string[]): string => keys.slice(0, 10).join(', ') + (keys.length > 10 ? ', …' : '');
 
 /**
  * Read a whole Zotero list, as it was at ONE moment.
@@ -434,7 +437,7 @@ async function readList<T extends ListEntry>(
     // A page with fewer than it can hold is the last one, unless Zotero counts more.
     if (total ? start + PAGE_LIMIT >= total : page.body.length < PAGE_LIMIT) break;
   }
-  if (pages === 1 && entries.size >= total) return { entries: [...entries.values()], version, missing: 0 };
+  if (pages === 1 && entries.size >= total) return { entries: [...entries.values()], version, missing: [] };
 
   const all = await ask<Record<string, number>>(list.path, `${listQuery}format=versions`);
   const wrong = notWhole(all.body, all.total || 1);
@@ -449,14 +452,14 @@ async function readList<T extends ListEntry>(
   const [path, byKey] = list.path === '/collections' ? ['/collections', 'collectionKey'] : ['/items', 'itemKey'];
   for (let i = 0; i < want.length; i += KEYS_PER_REQUEST)
     keep((await ask<T[]>(path, `${byKey}=${want.slice(i, i + KEYS_PER_REQUEST).join(',')}&limit=${KEYS_PER_REQUEST}`)).body);
-  const missing = want.filter((key) => !entries.has(key)).length;
+  const missing = want.filter((key) => !entries.has(key));
   log?.log(
     list.section,
     `Compared with Zotero's list of all ${Object.keys(all.body).length} keys (library version ${all.version})` +
       (gone || want.length
         ? `: it changed while it was being read — ${want.length} fetched again, ${gone} no longer there.`
         : ': complete.') +
-      (missing ? ` ${missing} of them Zotero did not hand over.` : '')
+      (missing.length ? ` ${missing.length} of them Zotero did not hand over: ${someKeys(missing)}.` : '')
   );
   return { entries: [...entries.values()], version: all.version, missing };
 }
@@ -492,7 +495,7 @@ export async function fetchTopItems(
   // `/top` lists notes and files that hang under no paper as well.
   const items = read.entries.filter((it) => it.data?.itemType !== 'attachment' && it.data?.itemType !== 'note');
   const dropped = read.entries.length - items.length;
-  onProgress?.(items.length, items.length + read.missing);
+  onProgress?.(items.length, items.length + read.missing.length);
   const byType = new Map<string, number>();
   for (const it of items) {
     const t = it.data?.itemType ?? '(unknown)';
@@ -727,8 +730,12 @@ const toNotes = (raw: RawNote[]): ZoteroNote[] =>
  * item (~1500). `?itemType=note` over `/items` returns child notes too (unlike `/items/top`,
  * which excludes them), each carrying its own `parentItem`, `key` and `version`.
  *
+ * `missing`: the notes Zotero names but didn't hand over. The sweep goes on without them, or one such note would stop
+ * every sync; the caller must then not count on a paper having none (FX-07).
+ *
  * `since`: only the notes made or changed after that library version. An Apply asks it before it makes notes, for
- * those that arrived after the preview (review F13).
+ * those that arrived after the preview (review F13). There one that isn't handed over is an error: it may be the very
+ * note that is about to be made.
  */
 export async function fetchAllNotes(
   plugin: RNPlugin,
@@ -736,7 +743,7 @@ export async function fetchAllNotes(
   onProgress?: FetchProgressFn,
   signal?: AbortSignal,
   since?: number
-): Promise<{ notes: ZoteroNote[]; version: number }> {
+): Promise<{ notes: ZoteroNote[]; version: number; missing: string[] }> {
   if (since === undefined) log?.section('Fetch Zotero notes');
   const read = await readList<RawNote>(
     plugin,
@@ -751,11 +758,11 @@ export async function fetchAllNotes(
     onProgress,
     signal
   );
-  // A note nobody told us about would be made a second time.
-  if (read.missing) throw new Error(`Zotero didn't give ${read.missing} of its notes. Please try again.`);
+  if (since !== undefined && read.missing.length)
+    throw new Error(`Zotero didn't give ${read.missing.length} of the notes added since the preview (${someKeys(read.missing)})`);
   const notes = toNotes(read.entries);
   log?.log('notes', `Fetched ${notes.length} note item(s) from Zotero.`);
-  return { notes, version: read.version };
+  return { notes, version: read.version, missing: read.missing };
 }
 
 /**
@@ -780,7 +787,7 @@ export async function fetchItemChildNotes(
     },
     log
   );
-  if (read.missing) throw new Error(`Zotero didn't give ${read.missing} of the notes of ${itemKey}.`);
+  if (read.missing.length) throw new Error(`Zotero didn't give ${read.missing.length} of its notes (${someKeys(read.missing)})`);
   return toNotes(read.entries);
 }
 

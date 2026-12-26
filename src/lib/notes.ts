@@ -428,15 +428,27 @@ export const safeRichTextToString = async (
   return hostText(plugin, rt);
 };
 
-/**
- * A text to DECIDE or WRITE by: the same, but null when part of it can't be read, also not a moment later
- * (review F2: "Phase" for "Phase A" went into 300 notes and was cached for the run). Never throws.
- */
-export const wholeRichText = async (plugin: RNPlugin, rt: RichTextInterface | undefined): Promise<string | null> => {
-  if (!rt || !Array.isArray(rt)) return '';
+/** A text as it reads now, and the rems RemNote didn't hand over: each leaves a hole in it. */
+export interface TextRead {
+  text: string;
+  missing: string[];
+}
+
+/** The same, but what isn't there is asked for once more a moment later, and what still isn't is told. Never throws. */
+export const readRichText = async (plugin: RNPlugin, rt: RichTextInterface | undefined): Promise<TextRead> => {
+  if (!rt || !Array.isArray(rt)) return { text: '', missing: [] };
   let missing = await loadReferences(plugin, rt);
   if (missing.length && (await aMomentLater(plugin, missing))) missing = await loadReferences(plugin, rt);
-  return missing.length ? null : hostText(plugin, rt);
+  return { text: await hostText(plugin, rt), missing };
+};
+
+/**
+ * A text to DECIDE or WRITE by: null when part of it can't be read, also not a moment later (review F2: "Phase"
+ * for "Phase A" went into 300 notes and was cached for the run). Never throws.
+ */
+export const wholeRichText = async (plugin: RNPlugin, rt: RichTextInterface | undefined): Promise<string | null> => {
+  const { text, missing } = await readRichText(plugin, rt);
+  return missing.length ? null : text;
 };
 
 /**

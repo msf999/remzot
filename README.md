@@ -44,8 +44,9 @@ each item into a hub for its references, citations, and related papers.
 
 ### Write-back (Remnote → Zotero)
 **Tags.** Edit an item's **Status**, **Rating**, or **Tags** in Remnote and Remzot pushes them back to
-Zotero as that item's tags on the next sync. For a document it creates or adopts, it adds *In Progress* to
-the item's Zotero tags at once.
+Zotero as that item's tags on the next sync, or at once with the page's own *Sync*. An **empty** Status is filled
+with *In Progress*, and that tag is added to the item's tags in Zotero: at once for a document it creates or adopts,
+else through a row in the preview.
 
 > [!WARNING]
 > **For tags, Remnote is the source of truth.** On push, Remzot **overwrites** the item's Zotero tags
@@ -55,7 +56,9 @@ the item's Zotero tags at once.
 **Notes.** What you write in an item's document is copied to Zotero as **one child note** of that item. Remzot
 marks the note as its own, replaces it whenever your text changes, and never touches a note you wrote in Zotero.
 Edit it in Remnote: the next push overwrites what was changed in that note in Zotero. When nothing of yours is
-left in a document, the sync offers to move its note to Zotero's trash (unticked).
+left in a document, the sync offers to move its note to Zotero's trash (unticked). A note whose document links to a
+bullet Remnote can't find is held back, and the Log says where that link is: mend it or take it out, or press *Sync*
+twice on the item's page to send the rest of the note as it reads.
 
 **Papers.** *Add* in the on-page menu and *Convert Inline Citations* create items in Zotero, and *Add* files one
 Zotero has already in the collection you pick (both below).
@@ -76,7 +79,8 @@ without a preview.
 
 ### On-page item menu
 On every synced item's page, below its properties, Remzot renders a quiet card with:
-- a one-click **per-item Sync** (pulls metadata, pushes your Status/Rating/Tags and your notes);
+- a one-click **per-item Sync** (pulls metadata, pushes your Status/Rating/Tags and your notes; what it did, or
+  could not do, is shown below the buttons);
 - **brand-icon links** out to Zotero (app & web), Connected Papers, Semantic Scholar, Google
   Scholar, OpenAlex, Inciteful, Litmaps, and ResearchRabbit;
 - a **scite** tally pill (supporting / mentioning / contradicting / unclassified); and

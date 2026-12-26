@@ -134,7 +134,14 @@ export const STORAGE = {
    * couldn't be pushed is still seen next run (R-065 review, 2026-12-05). Rewritten at the end of each Apply.
    */
   pushRecheck: 'pushRecheck',
-  /** The Zotero User ID of the library the pages here belong to: noted by an Apply that leaves none of another's (review F3). */
+  /**
+   * `{ from, to, own }` — when the last sync began to read the pages, and its `lastSync`. An edit of Status, Rating or
+   * Tags made in between came too late for it, and is the next one's (FX-04). `own`: `{ [remId]: epoch-ms }`, the pages
+   * of which that sync wrote such a row itself, with its end; their rows count from then on. Versions before 0.7.1 don't
+   * know this value.
+   */
+  lastRead: 'lastRead',
+  /** The Zotero User ID of the library the pages here belong to: noted by an Apply (review F3, FX-10). */
   library: 'libraryUserId',
   /** The OpenAlex work id of each DOI in the library (semantic.ts `fetchLibraryWids`) — on this device only. */
   openAlexIds: 'openAlexIds',

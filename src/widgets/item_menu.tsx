@@ -984,6 +984,10 @@ function ItemMenu() {
   // At most ONE of the three lists is open at a time (clicking another switches to it).
   const [openList, setOpenList] = useState<'refs' | 'inlib' | 'cites' | 'related' | null>(null);
   const [syncing, setSyncing] = useState(false);
+  // What the last Sync said, shown under the buttons until the next one or until the page changes, as well as in the toast:
+  // RemNote drops a toast that follows another of the plugin's within ten seconds, and a second Sync may send a note
+  // with a gap in it, which only the first one's message warns of (R-073, GX-10).
+  const [syncSaid, setSyncSaid] = useState<{ page: string; text: string; bad: boolean } | null>(null);
   const [sem, setSem] = useState<SemState>(SEM_IDLE);
   // scite.ai tallies for the focus paper + every row, keyed by normalized DOI. Fetched OFF the
   // citations-bar critical path (its own effect below) so the bar paints without waiting on scite and
@@ -1094,6 +1098,7 @@ function ItemMenu() {
   // Everything's 🔄 Another swaps the paper in its queue, and no URL change follows, so the menu went on
   // showing (and syncing) the paper before (R-070). So ask, and read the page again when it is another one.
   const pageId = tracked?.documentId ?? '';
+  useEffect(() => setSyncSaid(null), [pageId]);
   const pageNow = async (): Promise<string> =>
     (await plugin.widget.getWidgetContext<WidgetLocation.DocumentBelowTitle>().catch(() => undefined))?.documentId ?? '';
   useEffect(() => {
@@ -1530,11 +1535,16 @@ function ItemMenu() {
     : '';
 
   // Per-item Sync: pull metadata + push user-owned tags via syncSingleItem, keyed by the stored
-  // Zotero key. Errors (missing key, 404, version conflict, bad creds) are surfaced as toasts.
+  // Zotero key. Errors (missing key, 404, version conflict, bad creds) are surfaced as toasts, and under the buttons.
   const onSync = async (): Promise<void> => {
     if (syncing) return;
+    const say = async (text: string, bad: boolean, toast = true): Promise<void> => {
+      setSyncSaid({ page: data.documentId, text, bad });
+      if (toast) await plugin.app.toast(text);
+    };
+    setSyncSaid(null);
     if (!data.zoteroKey) {
-      await plugin.app.toast("This item has no Zotero key — can't sync it.");
+      await say("This item has no Zotero key — can't sync it.", true);
       return;
     }
     setSyncing(true);
@@ -1543,11 +1553,11 @@ function ItemMenu() {
       if (!here) return;
       const rem = await plugin.rem.findOne(data.documentId);
       if (!rem) {
-        await plugin.app.toast('Could not find this document to sync.');
+        await say('Could not find this document to sync.', true);
         return;
       }
       const result = await syncSingleItem(plugin, rem, ctx);
-      await plugin.app.toast(result.message);
+      await say(result.message, result.status !== 'synced' || !!result.unsent);
       // Nudge the tracker (session reads are reactive) so the "Sync · <date>" label refreshes.
       await plugin.storage.setSession(SESSION.navTick, Date.now());
     } catch (err) {
@@ -1555,9 +1565,7 @@ function ItemMenu() {
       // up. The push/412 path and any unexpected error (e.g. an un-reloaded powerup slot) are NOT
       // pre-toasted, so surface those here.
       console.error('Remzot single-item sync failed:', err);
-      if (!(err as { toasted?: boolean } | null)?.toasted) {
-        await plugin.app.toast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
-      }
+      await say(`Sync failed: ${err instanceof Error ? err.message : String(err)}`, true, !(err as { toasted?: boolean } | null)?.toasted);
     } finally {
       setSyncing(false);
     }
@@ -1874,6 +1882,21 @@ function ItemMenu() {
             </span>
           )}
         </div>
+
+        {/* What the last Sync said; in red when something was not synced or not sent. */}
+        {syncSaid && syncSaid.page === data.documentId && (
+          <div
+            className="rn-clr-content-tertiary text-xs"
+            style={{
+              marginTop: 6,
+              textAlign: 'center',
+              overflowWrap: 'anywhere',
+              ...(syncSaid.bad ? { color: 'var(--rn-clr-content-negative, #dc2626)' } : {}),
+            }}
+          >
+            {syncSaid.text}
+          </div>
+        )}
 
         {/* ZONE 2 — citations tab bar (only with a DOI): References | In Library | Citations | Related
             (single-open; the active tab gets a 2px accent underline that connects to the list below). */}

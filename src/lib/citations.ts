@@ -135,8 +135,33 @@ function places(values: number[]): number[] | null {
 }
 
 /**
+ * The numbers of a list whose keys are ids: each id's place among them. In the deposit's order when that is the
+ * paper's (nearly all ids ascend), where one key more or less just takes, or leaves, a place; else in the ids' own
+ * order, if they follow each other in equal steps; else null. Works under one number share an id.
+ */
+function idPlaces(ids: number[], keys: string[]): number[] | null {
+  if (ascending(ids.filter((id) => !Number.isNaN(id))) < MOST * ids.length) return places(ids);
+  const seen = new Map<string | number, number>();
+  return ids.map((id, i) => {
+    const own = Number.isNaN(id) ? keys[i] : id;
+    if (!seen.has(own)) seen.set(own, seen.size + 1);
+    return seen.get(own) as number;
+  });
+}
+
+/** Whether numbers go in steps of 5 or 10, as only ids do: (nearly) all of them are multiples of 5. */
+const byFives = (numbers: number[]): boolean => {
+  const distinct = [...new Set(numbers)];
+  const fives = distinct.filter((n) => n % 5 === 0);
+  return fives.length > 2 && fives.length >= MOST * distinct.length;
+};
+
+/** No number has this many works under it (18 was the most in 2,600 papers): one that does is a chapter's, or a list's. */
+const WORKS_MAX = 40;
+
+/**
  * The citation number of each reference, worked out from the `key`s Crossref deposits carry. Publishers write
- * them differently, so this goes by the forms it knows, and by nothing when a list has another (review F26):
+ * them differently, so this goes by the forms seen in random papers (review F26, FX-03):
  *   - A number after the same text in (nearly) every key: `ref12`, `…_CR12`, `…_bib12`, `CIT0012`,
  *     `PhysRevB…Cc12R1` (APS: R2 is a second work under [12]), `ref12/cit14` (ACS), `(cit12)/*[position()=1]` (RSC).
  *     It is taken as written — also when the list has gaps or doesn't begin at 1: works without a deposit are
@@ -144,14 +169,19 @@ function places(values: number[]): number[] | null {
  *   - Counted from 0 (`ref0`): one more than written. `e_1_2_11_13_1` (Wiley and others), whose 2 is the first
  *     reference: one less.
  *   - `…_bib0060`, `…_b0060` (Elsevier): ids, not numbers — in steps of 5, 10 or 1, with gaps where a reference was
- *     taken out and odd ones where one was put in. The number is the reference's place in the list; works under one
- *     number share an id (`sbref0195a`). In lists with `…_h0060` it isn't: those are works under some number, which
- *     the key doesn't tell, and they take a place in the list each.
+ *     taken out and odd ones where one was put in. The number is the reference's place in the list, and a key that looks
+ *     different takes a place as well; works under one number share an id (`sbref0195a`). In lists with `…_h0060` it
+ *     isn't: those are works under some number, which the key doesn't tell, and they take a place in the list each.
+ *   - `…_br000005`, `…_b0005_1`, `bib10` … (Elsevier too): under whatever letters, a list with three different numbers
+ *     or more that are (nearly) all multiples of 5 holds ids of that kind (FX-03: 10 of 1,350 Elsevier papers were
+ *     numbered [5], [10], [15]). A paper of which only every fifth reference was deposited would be read wrongly; none
+ *     was seen (GX-09).
  *   - `427720`, `427721` … (journal software): ids too, in the paper's order.
- * Checked on 2026-12-25 on 800 random papers and against the numbers ten open ones print.
+ * Checked on 2026-12-25 on 3,400 random papers, and against the numbers that nine open ones of Elsevier's print.
  *
- * Returns null when the keys can't number the list (author-year keys, keys with no digits). A key that doesn't look
- * like the others ("supp1" among "ref1", "ref2") gets number 0.
+ * Returns null when the keys can't number the list: author-year keys, keys with no digits, two lists in one deposit where
+ * that can be told (Wiley's keys, or more than WORKS_MAX works under one number).
+ * Among numbers taken as written, a key that doesn't look like the others ("supp1" among "ref1", "ref2") gets 0.
  */
 export function numberReferences(keys: (string | null | undefined)[]): RefNumber[] | null {
   const clean = keys.map((k) => (k ?? '').replace(/^#cr-split#-/, ''));
@@ -167,16 +197,13 @@ export function numberReferences(keys: (string | null | undefined)[]): RefNumber
     const values = ids.map((m) => (m ? Number(m[2]) : NaN));
     let numbers: number[] | null;
     if (ids.some(under)) {
+      // Those that aren't under another go in steps of 5. (No list with other steps was seen: it gets no numbers.)
+      const own = values.filter((v, i) => ids[i] && !under(ids[i]));
+      const five = own.filter((v) => v % 5 === 0);
+      if (five.length < MOST * own.length || (own.length > 2 && five.every((v) => v % 10 === 0))) return null;
       numbers = ids.map((m, i) => (m && !under(m) && values[i] % 5 === 0 ? values[i] / 5 : 0));
       if (!numbers.some(Boolean)) return null;
-    } else if (ascending(values.filter((v) => !Number.isNaN(v))) >= enough) {
-      const seen = new Map<string, number>();
-      numbers = ids.map((m, i) => {
-        const id = m ? m[2] : clean[i];
-        if (!seen.has(id)) seen.set(id, seen.size + 1);
-        return seen.get(id) as number;
-      });
-    } else numbers = places(values);
+    } else numbers = idPlaces(values, clean);
     return numbers && numbers.map((n, i) => ({ n, part: Number(ids[i]?.[4] ?? 0) || (ids[i]?.[3] ? parseInt(ids[i]?.[3] as string, 36) - 9 : 0) }));
   }
 
@@ -188,20 +215,26 @@ export function numberReferences(keys: (string | null | undefined)[]): RefNumber
     if (count < enough) return null;
     if (mostCommon(numbers).count >= enough) continue;
 
+    // With two lists in one deposit, each has a [5]: this is the lists' own number then. (Wiley: `e_1_2_<list>_<number>_1`.)
+    if (mostCommon(numbers).count > WORKS_MAX) return null;
+    if (/^e_1_\d+_$/.test(before as string) && groups.filter((g) => g.length > pos + 2).length >= enough) return null;
+
+    // The next group that differs orders the works under one number.
+    let next = pos + 1;
+    while (groups.some((g) => g.length > next) && new Set(alike.flatMap((g) => g?.[next]?.digits ?? [])).size < 2) next++;
+    const parts = alike.map((g) => Number(g?.[next]?.digits ?? 0));
+
     const first = Math.min(...numbers);
-    let toNumber: ((n: number) => number) | null = (n) => n;
+    // Ids: Elsevier's, or those of the journal's software — unless they may be years.
+    if (byFives(numbers) || (first > 100 && !numbers.every((n) => n > 1700 && n < 2100))) {
+      const placed = idPlaces(alike.map((g) => (g ? Number(g[pos].digits) : NaN)), clean);
+      return placed && placed.map((n, i) => ({ n, part: parts[i] }));
+    }
+    let toNumber = (n: number): number => n;
     if (first === 0) toNumber = (n) => n + 1;
     else if (first > 1 && /^e_1_(?:\d+_)+$/.test(before as string)) toNumber = (n) => n - 1;
-    else if (first > (before ? 100 : 1)) {
-      // Ids of the journal's software — unless they may be years.
-      const ranks = first > 100 && !numbers.every((n) => n > 1700 && n < 2100) ? places(numbers) : null;
-      toNumber = ranks && ((n) => ranks[numbers.indexOf(n)]);
-    }
-    if (!toNumber) return null;
-    const number = toNumber;
-    let part = pos + 1;
-    while (groups.some((g) => g.length > part) && new Set(alike.flatMap((g) => g?.[part]?.digits ?? [])).size < 2) part++;
-    return alike.map((g) => (g ? { n: number(Number(g[pos].digits)), part: Number(g[part]?.digits ?? 0) } : { n: 0, part: 0 }));
+    else if (first > (before ? 100 : 1)) return null;
+    return alike.map((g, i) => (g ? { n: toNumber(Number(g[pos].digits)), part: parts[i] } : { n: 0, part: 0 }));
   }
   return null;
 }

@@ -362,8 +362,9 @@ export const ZoteroSync = () => {
         // So are a suspicious run's tag pushes: many papers' properties didn't come back (R-064 review).
         ...(newPlan.tagPushesSuspect ? [] : newPlan.toPushTags.map((e) => e.id)),
         // A suspicious run's note pushes start unticked (R-034): applying them could overwrite
-        // hundreds of Zotero notes with versions missing lines.
-        ...(newPlan.notesSuspect ? [] : newPlan.toPushNotes.map((e) => e.id)),
+        // hundreds of Zotero notes with versions missing lines. New ones also do while Zotero keeps back a note that
+        // may be one of them (FX-07).
+        ...(newPlan.notesSuspect ? [] : newPlan.toPushNotes.filter((e) => e.noteKey || !newPlan.notesMissing)).map((e) => e.id),
       ];
       setSelected(new Set(allIds));
       setPlan(newPlan);
@@ -373,8 +374,9 @@ export const ZoteroSync = () => {
       // Apply → handleApply early-returns and the Apply button is disabled) could never stamp
       // lastSyncAt, leaving the Remnote → Zotero push direction permanently unreachable.
       if (ctx.lastSyncAt === 0) {
-        await plugin.storage.setSynced(STORAGE.lastSync, Date.now());
-        ctx.lastSyncAt = Date.now();
+        const from = ctx.readFrom ?? Date.now(); // when this preview began to read: what was edited since may be missing in it
+        await plugin.storage.setSynced(STORAGE.lastSync, from);
+        ctx.lastSyncAt = ctx.lastReadAt = from;
         log.log('run', 'Seeded last-sync baseline (first run) — edits after now are push-detectable.');
       }
 
@@ -413,21 +415,40 @@ export const ZoteroSync = () => {
       }
       if (newPlan.partialFetchSkippedDeletes) {
         parts.push(
-          `Fetched ${items.length} item(s) but Zotero reports ${reportedTotal || 'more'} — the fetch looks incomplete, so deletions were suppressed, of papers that seem gone and of pages without a Zotero key. Re-run once the full library loads.`
+          `Fetched ${items.length} item(s) but Zotero reports ${reportedTotal || 'more'} — the fetch looks incomplete, so deletions were suppressed, of papers that seem gone and of pages without a Zotero key. Wait a minute and click Get from Zotero again; if it stays so, the Log names the papers Zotero doesn't give.`
         );
       }
       if (newPlan.leftAlone) {
         parts.push(
-          `${newPlan.leftAlone} page(s) or paper(s) left alone — it can't be told which belongs to which, or RemNote didn't give all of them; the Log says which and why.`
+          `${newPlan.leftAlone} page(s) or paper(s) left alone — it can't be told which belongs to which, or RemNote didn't give all of them; the Log names them and says what settles it.`
+        );
+      }
+      if (newPlan.duplicatesLeft) {
+        parts.push(
+          `${newPlan.duplicatesLeft} duplicate lookup rem(s) not offered for folding, since the second one has a back or tags of its own; the Log names them.`
+        );
+      }
+      if (newPlan.collectionsUnknown) {
+        parts.push(
+          `${newPlan.collectionsUnknown} paper(s) are in a collection that Zotero's list of collections doesn't name, so their Collections were left as they are; the Log names them.`
         );
       }
       if (newPlan.notesSuspect) {
         parts.push(
-          `Note pushes look unreliable this run: ${newPlan.notesHeldBack} note(s) were held back because RemNote returned nothing for part of their doc, and ${newPlan.toPushNotes.length} would be pushed — so they are left unticked. Wait a minute and click Get from Zotero again; tick them only if you expected this many.`
+          `Note pushes look unreliable this run: ${newPlan.notesSuspect}. So the ${newPlan.toPushNotes.length} note push(es) are left unticked. Wait a minute and click Get from Zotero again; tick them only if you expected this many.${
+            newPlan.notesHeldBack
+              ? " If notes stay held back, links in them point at rems that are gone: the Log lists them. Press Sync twice on such a paper's page to send its note as it reads."
+              : ''
+          }`
         );
       } else if (newPlan.notesHeldBack) {
         parts.push(
-          `${newPlan.notesHeldBack} note(s) held back — part of their doc couldn't be read (RemNote still loading, or a link to a missing rem); the Log lists them.`
+          `${newPlan.notesHeldBack} note(s) held back — part of their doc couldn't be read (RemNote still loading, or a link to a missing rem); the Log lists them. If it stays so, press Sync twice on the paper's page: that sends its note as it reads.`
+        );
+      }
+      if (newPlan.notesMissing) {
+        parts.push(
+          `Zotero names ${newPlan.notesMissing} note(s) that it didn't hand over; the Log has their keys. One of them may be the note of a page here, so new notes are left unticked: tick them if you know that it isn't.`
         );
       }
       if (newPlan.notesTooLong) {
@@ -452,7 +473,7 @@ export const ZoteroSync = () => {
       }
       if (newPlan.tagPushesHeldBack) {
         parts.push(
-          `${newPlan.tagPushesHeldBack} tag push(es) held back — their Status, Rating or Tags couldn't be read (RemNote still loading, or a property with two rows); the Log lists them.`
+          `${newPlan.tagPushesHeldBack} tag push(es) held back — their Status, Rating or Tags couldn't be read (RemNote still loading, a property with two rows, or a link to a missing rem); the Log lists them.`
         );
       }
       if (newPlan.tagsUnread) {
@@ -475,6 +496,8 @@ export const ZoteroSync = () => {
         !newPlan.tagsUnread &&
         !newPlan.notesHeldBack &&
         !newPlan.notesTooLong &&
+        !newPlan.notesMissing &&
+        !newPlan.collectionsUnknown &&
         !newPlan.leftAlone &&
         !newPlan.suspect &&
         !newPlan.emptyLibrarySkippedDeletes &&
