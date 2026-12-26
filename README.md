@@ -55,10 +55,13 @@ else through a row in the preview.
 
 **Notes.** What you write in an item's document is copied to Zotero as **one child note** of that item. Remzot
 marks the note as its own, replaces it whenever your text changes, and never touches a note you wrote in Zotero.
-Edit it in Remnote: the next push overwrites what was changed in that note in Zotero. When nothing of yours is
-left in a document, the sync offers to move its note to Zotero's trash (unticked). A note whose document links to a
-bullet Remnote can't find is held back, and the Log says where that link is: mend it or take it out, or press *Sync*
-twice on the item's page to send the rest of the note as it reads.
+Edit it in Remnote. If you edit it in Zotero, Remzot replaces it only when you say so: once your text in Remnote
+changes, its row in the preview starts unticked, and the page's *Sync* asks first. The same goes for a note with a
+picture that you only opened in Zotero, since Zotero saves it then. To keep a note as your own, delete its last line,
+`remzot:…`; the document then gets a new one. When nothing of yours is left in a document, the sync offers to move its
+note to Zotero's trash (unticked). A note whose document links to a bullet Remnote can't find is held back, and the Log
+says where that link is: mend it or take it out, or press *Sync* twice on the item's page to send the rest of the note
+as it reads.
 
 **Papers.** *Add* in the on-page menu and *Convert Inline Citations* create items in Zotero, and *Add* files one
 Zotero has already in the collection you pick (both below).

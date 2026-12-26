@@ -36,8 +36,8 @@ export const ZOTERO_NOTE_MAX_CHARS = 500000;
  */
 // ANCHORED to the trailing paragraph on purpose. An unanchored scan would treat a hand-written
 // Zotero note that merely QUOTES a marker (e.g. the user pasted one item's note under another as
-// a cross-reference) as one of ours — and we would then overwrite it. Anchoring is safe because
-// the 2026-09-01 live probe confirmed Zotero round-trips our note HTML byte-identically.
+// a cross-reference) as one of ours — and we would then overwrite it. Zotero's web API gives our
+// HTML back byte for byte (live, 2026-09-01). Its editor doesn't: there `readNoteMark` goes by other rules.
 export const NOTE_MARKER_RE = /<p>\s*remzot:([0-9a-f]{8,32})\s*<\/p>$/i;
 
 export const extractNoteHash = (noteHtml: string): string | null => {
@@ -45,9 +45,46 @@ export const extractNoteHash = (noteHtml: string): string | null => {
   return m ? m[1].toLowerCase() : null;
 };
 
+/** The rem that the first link to RemNote in a note's HTML opens, '' when there is none. */
+const firstRemLinked = (html: string): string =>
+  /\bhref="https:\/\/www\.remnote\.com\/w\/[^"/]+\/(?:[^"/]*-)?([^"/-]+)"/.exec(html)?.[1] ?? '';
+
 /** The page a note was written from: the rem its first line links to (`remnoteDeepLink`), '' when that isn't a link. */
 export const noteSourcePage = (noteHtml: string): string =>
-  /^\s*<p>\s*<a href="https:\/\/www\.remnote\.com\/w\/[^"/]+\/(?:[^"/]*-)?([^"/-]+)"/.exec(noteHtml || '')?.[1] ?? '';
+  /^\s*<p>\s*<a href="https:\/\/www\.remnote\.com\//.test(noteHtml || '') ? firstRemLinked(noteHtml) : '';
+
+/** The mark, wherever it stands in a note. */
+export const MARK_RE = /\bremzot:([0-9a-f]{8,32})\b/gi;
+
+/** What says that Remzot wrote a note. */
+export interface NoteMark {
+  /** The hash of the text it was written from. */
+  hash: string;
+  /** The page it was written from, by its title's link; '' if there is none. */
+  page: string;
+  /** Zotero's editor has saved it since: it was edited there, or opened with a picture in it. */
+  resaved: boolean;
+}
+
+/**
+ * Remzot's mark on a note; null when the note is not Remzot's.
+ *
+ * Zotero's editor puts a note into a frame of its own when it saves it, and the mark is no longer the last thing in it.
+ * Until 2026-12-26 such a note passed for one of the user's, and its page got a second one (R-083). The editor saves when
+ * the note is edited, and already when one with a picture is opened, since it takes the picture in; the two can't be told
+ * apart. In the frame the user may have written anywhere, above the title and behind the mark too. So there the mark alone
+ * says that the note is Remzot's, and the first link to RemNote, which is the title's, whose it is. That takes in a note of
+ * the user's that quotes a whole Remzot note; so a `resaved` note is never replaced unasked. Without the mark it is the
+ * user's.
+ */
+export const readNoteMark = (noteHtml: string): NoteMark | null => {
+  const html = (noteHtml || '').trim();
+  const hash = extractNoteHash(html);
+  if (hash) return { hash, page: noteSourcePage(html), resaved: false };
+  const inside = /^<div\b[^>]*\bdata-schema-version=[^>]*>([\s\S]*)<\/div>$/i.exec(html)?.[1] ?? '';
+  const mark = [...inside.matchAll(MARK_RE)].pop();
+  return mark ? { hash: mark[1].toLowerCase(), page: firstRemLinked(inside), resaved: true } : null;
+};
 
 /**
  * FNV-1a over 2x32 bits -> 16 hex chars. Synchronous (crypto.subtle is async and needs a secure

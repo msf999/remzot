@@ -252,7 +252,9 @@ export const ZoteroSync = () => {
               e.formatOnly
                 ? 'update Zotero note — format only, your text is unchanged'
                 : `${e.noteKey ? 'update' : 'create'} Zotero note`
-            } — ${e.lineCount} line${e.lineCount === 1 ? '' : 's'}`,
+            } — ${e.lineCount} line${e.lineCount === 1 ? '' : 's'}${
+              e.resaved ? '; opened or edited in Zotero since: what you wrote there would be replaced' : ''
+            }`,
           })),
         },
         {
@@ -265,7 +267,7 @@ export const ZoteroSync = () => {
             name: e.name || '(untitled)',
             detail: `${
               e.reason === 'empty' ? 'no notes of yours in RemNote' : 'only the abstract, which Zotero already has'
-            } — the note reads: ${e.preview}`,
+            }${e.resaved ? '; opened or edited in Zotero since' : ''} — the note reads: ${e.preview}`,
           })),
         },
         {
@@ -363,8 +365,8 @@ export const ZoteroSync = () => {
         ...(newPlan.tagPushesSuspect ? [] : newPlan.toPushTags.map((e) => e.id)),
         // A suspicious run's note pushes start unticked (R-034): applying them could overwrite
         // hundreds of Zotero notes with versions missing lines. New ones also do while Zotero keeps back a note that
-        // may be one of them (FX-07).
-        ...(newPlan.notesSuspect ? [] : newPlan.toPushNotes.filter((e) => e.noteKey || !newPlan.notesMissing)).map((e) => e.id),
+        // may be one of them (FX-07), and so does each that would replace a note the user may have edited in Zotero (R-083).
+        ...(newPlan.notesSuspect ? [] : newPlan.toPushNotes.filter((e) => (e.noteKey || !newPlan.notesMissing) && !e.resaved)).map((e) => e.id),
       ];
       setSelected(new Set(allIds));
       setPlan(newPlan);
@@ -401,6 +403,12 @@ export const ZoteroSync = () => {
       if (formatOnly) {
         parts.push(
           `${formatOnly} of the note pushes only update the note's format — your text is unchanged; the Zotero note will look like the doc does in RemNote. A one-time update.`
+        );
+      }
+      const resaved = newPlan.toPushNotes.filter((e) => e.resaved).length;
+      if (resaved) {
+        parts.push(
+          `Left unticked: ${resaved} note push(es) that would replace a note opened or edited in Zotero since Remzot wrote it. Tick those in which you wrote nothing of your own.`
         );
       }
       if (newPlan.toTrashNotes.length) {
