@@ -36,10 +36,11 @@ import {
   pushItemCollections,
   pushItemTags,
   pushNoteHtml,
-  type NoteCreateResult,
+  type NoteWriteResult,
   readZoteroCreds,
   topItemKeys,
   trashZoteroItem,
+  updateChildNotes,
   ZOTERO_WRITE_BATCH,
   zoteroThrottleReport,
   type ZoteroNote,
@@ -62,10 +63,12 @@ import {
   type NoteMark,
   type NoteSource,
   remnoteDeepLink,
-  renderMarkdown,
+  hashedText,
   readNoteMark,
   readRichText,
   safeRichTextToString,
+  sameLook,
+  saysSomething,
   type TextRead,
   wholeRichText,
 } from './notes';
@@ -261,15 +264,13 @@ export interface NotePushEntry {
   noteVersion?: number;
   /** Rendered note HTML, marker included. */
   html: string;
-  /** Hash of the cheap markdown rendering — what the marker carries. */
+  /** Hash of the page's text — what the marker carries. */
   hash: string;
   /** Number of body lines, for the preview row. */
   lineCount: number;
   /**
-   * The stored note holds the same text, written in an older format — before RemNote's hidden
-   * References portal was left out (R-031), or before notes followed how RemNote draws the doc
-   * (aliases, pins, clozes, flashcards; 2026-11-06). A one-time rewrite, which the mass-rewrite guard
-   * does not count.
+   * The stored note holds the page's text, but it looks otherwise: something on the page was made a heading, ticked,
+   * numbered…, or an older Remzot wrote the note, which copied less of the look. The mass-rewrite guard doesn't count these.
    */
   formatOnly?: boolean;
   /**
@@ -283,9 +284,9 @@ export interface NotePushEntry {
  * A built note plus what could not be read for it (see `buildNoteForDoc`): `unresolved` counts body
  * links whose target could not be read, linked rems whose own name points at one that could not
  * (`halfNames`, as they read), AND bullets RemNote did not hand over (`missingBullets` of them), and one more
- * when the rich pass read other texts than the cheap one (`differs`); `unresolvedIds` are the rems that are
+ * when a second reading gave other texts than the first (`differs`); `unresolvedIds` are the rems that are
  * missing. And `legacyHashes` — the hashes the same content had in the formats Remzot wrote before, newest
- * first, leaving out `hash` itself. Meaningful on the cheap pass, the one whose hash is compared.
+ * first, leaving out `hash` itself.
  */
 export type NoteBuild = BuiltNote & {
   unresolved: number;
@@ -294,10 +295,10 @@ export type NoteBuild = BuiltNote & {
   missingBullets: number;
   differs: boolean;
   legacyHashes: string[];
-  /** A hash of every text that was read, in order; the same in both passes unless one of them missed something. */
+  /** A hash of every text that was read, in order; the same in two readings unless one of them missed something. */
   read: string;
-  /** Rich pass: the lines that belong to pages inside this one, which the note leaves out. */
-  nestedLines: number;
+  /** RemNote didn't answer a question about how something looks: the note may look plainer than the page. */
+  unsure: boolean;
 };
 
 /** Why a doc has no note to push: no body of the user's, or only the abstract Remzot wrote. */
@@ -385,6 +386,11 @@ export interface SyncPlan {
    * could not be compared at all, so no note was staged for them this run (R-034).
    */
   notesHeldBack: number;
+  /**
+   * Notes that look otherwise than their page, whose text is the same, but RemNote didn't tell all of how the page looks,
+   * or told it otherwise the second time: they stay as they are until the next sync (HX-03).
+   */
+  looksUntold: number;
   /** Docs whose note is longer than Zotero takes, so it isn't offered; the log names them. */
   notesTooLong: number;
   /** Why this run's note pushes look untrustworthy (many held back, or a mass rewrite), in words: they start unticked then. */
@@ -580,6 +586,8 @@ export interface SyncContext {
   /** Rem id → resolved name, used by the diff to avoid re-resolving the same reference; and the rem it is under. */
   refNameCache: Map<string, string>;
   refParentCache: Map<string, string | null>;
+  /** Rem id → how a reference to it looks (`HtmlOptions.target`), for the notes. */
+  refLookCache: Map<string, { highlight?: string; text?: RichTextInterface }>;
   /** Epoch-ms of the last successful Apply (0 if never). Gates local-edit → Zotero push. */
   lastSyncAt: number;
   /** When that sync began to read the pages (`lastSyncAt` when it isn't known), and when this one did (`editedSince`). */
@@ -734,7 +742,7 @@ export async function buildSyncContext(
     const marked = all.notes.filter((n) => n.parentItem && readNoteMark(n.note));
     for (const n of marked) notesByParent.set(n.parentItem!, [...(notesByParent.get(n.parentItem!) ?? []), n]);
     const resaved = marked.filter((n) => readNoteMark(n.note)?.resaved).length;
-    log?.log('notes', `${marked.length} of ${all.notes.length} note(s) carry a Remzot marker${resaved ? `; ${resaved} of them were opened or edited in Zotero since` : ''}.`);
+    log?.log('notes', `${marked.length} of ${all.notes.length} note(s) carry a Remzot marker${resaved ? `; ${resaved} of them were opened or edited in Zotero since. Whether those still look like their pages can't be told: Sync, pressed twice on a page, writes its note anew` : ''}.`);
     const twice = [...notesByParent].filter(([, notes]) => notes.length > 1).map(([key]) => key);
     if (twice.length) log?.log('notes', `${twice.length} item(s) have more than one: ${twice.slice(0, 10).join(', ')}${twice.length > 10 ? ', …' : ''}.`);
   }
@@ -750,6 +758,7 @@ export async function buildSyncContext(
     collectionRemByKey: new Map(),
     collectionsBuilt: false,
     refNameCache: new Map(),
+    refLookCache: new Map(),
     refParentCache: new Map(),
     lastSyncAt,
     lastReadAt,
@@ -786,10 +795,11 @@ async function ownNote(
   const mine: (ZoteroNote & { mark: NoteMark })[] = [];
   for (const note of notes ?? []) {
     const mark = readNoteMark(note.note);
-    if (!mark || (mark.page && mark.page !== page._id && (await findRem(plugin, mark.page)))) continue;
-    mine.push({ ...note, mark });
+    if (!mark) continue;
+    const others = mark.pages.includes(page._id) ? [] : await Promise.all(mark.pages.map((id) => findRem(plugin, id)));
+    if (!others.some(Boolean)) mine.push({ ...note, mark });
   }
-  const other = (n: { mark: NoteMark }): number => Number(n.mark.page !== page._id);
+  const other = (n: { mark: NoteMark }): number => Number(!n.mark.pages.includes(page._id));
   mine.sort((a, b) => other(a) - other(b) || Number(a.mark.resaved) - Number(b.mark.resaved) || b.version - a.version || (a.key < b.key ? -1 : 1));
   return mine[0];
 }
@@ -2318,14 +2328,12 @@ export async function removeRemDeep(
 }
 
 /**
- * Serialize one item doc's body into a Zotero-ready note.
+ * Serialize one item doc's body into a Zotero-ready note: all of the page, as RemNote draws it (mo, 2026-11-06 and
+ * 2026-12-27), but for its properties, which Zotero has itself.
  *
- * `rich` = false is the detection pass (~2 host calls: children + descendants). `rich` = true adds
- * heading level / todo state / sub-document detection at ~3 calls per rem, so it is only paid for
- * items actually being pushed — with `probe`, the cheap build, whose hash goes into the marker so that
- * it stays comparable run to run. If the two passes didn't read the same texts, one of them missed
- * something (or the page was edited in between): that counts as unresolved, since the marker would
- * claim lines the note hasn't got, for good (review F11).
+ * A note that is about to be sent is built twice, the second time with the `first` build. If the two readings didn't
+ * give the same texts, one of them missed something (or the page was edited in between): that counts as unresolved,
+ * since the marker would claim lines the note hasn't got, for good (review F11).
  *
  * `unresolved` counts body links whose target or whose name could not be read (findOne found nothing or
  * threw), and bullets RemNote did not hand over (see `collectBody`). Those texts are missing from this
@@ -2344,9 +2352,8 @@ export async function buildNoteForDoc(
   ctx: SyncContext,
   doc: PluginRem,
   name: string,
-  rich: boolean,
-  probe?: Pick<NoteBuild, 'hash' | 'read'> | null,
   abstract?: string,
+  first?: Pick<NoteBuild, 'read'> | null,
   why?: { reason?: NoNoteReason }
 ): Promise<NoteBuild | null> {
   const unresolved = new Set<string>();
@@ -2417,46 +2424,68 @@ export async function buildNoteForDoc(
   const remLink = ctx.kbId
     ? (id: string, label?: string) => remnoteDeepLink(ctx.kbId as string, id, label ?? '')
     : undefined;
-  // Rich pass only: the address behind an inline link (the Link rem's URL property), and the highlight
-  // colour of what a reference points at. Both cached per run; a failed read just loses the link or colour.
-  const cachedRead = async (key: string, read: () => Promise<string | undefined>): Promise<string | undefined> => {
+  // The name of a tag, the address behind an inline link (the Link rem's URL property), and how a referenced rem looks:
+  // each read once per run. When such a read fails the note goes without it, and `unsure` says so. An empty answer doesn't
+  // show: that is what the second reading is for (`readAgain`).
+  let unsure = false;
+  const cachedRead = async (key: string, read: () => Promise<string | undefined>): Promise<string> => {
     const cached = ctx.refNameCache.get(key);
-    if (cached !== undefined) return cached || undefined;
-    let v = '';
+    if (cached !== undefined) return cached;
     try {
-      v = ((await read()) ?? '').trim();
+      const v = ((await read()) ?? '').trim();
+      ctx.refNameCache.set(key, v);
+      return v;
     } catch {
-      v = '';
+      unsure = true;
+      return '';
     }
-    ctx.refNameCache.set(key, v);
-    return v || undefined;
   };
+  const tagName = (tag: PluginRem) =>
+    cachedRead(`tag~${tag._id}`, async () => ((await tag.isPowerup()) ? '' : (await readRichText(plugin, tag.text)).text));
   const linkUrl = (id: string) =>
     cachedRead(`url~${id}`, async () => {
-      const r = await plugin.rem.findOne(id);
+      const r = await findRem(plugin, id);
       return r && (await r.hasPowerup(LINK_POWERUP)) ? await r.getPowerupProperty(LINK_POWERUP, 'URL') : undefined;
     });
-  const refHighlight = (id: string) =>
-    cachedRead(`hl~${id}`, async () => (await (await plugin.rem.findOne(id))?.getHighlightColor()) ?? undefined);
-  const all = await collectBody(plugin, doc, ref, rich, refHidden, {
+  const target = async (id: string): Promise<{ highlight?: string; text?: RichTextInterface } | undefined> => {
+    const cached = ctx.refLookCache.get(id);
+    if (cached) return cached;
+    try {
+      const r = await plugin.rem.findOne(id);
+      if (!r) throw new Error('its name was there a moment ago');
+      // A picture cut from a PDF, a formula: the reference shows it. A name with a reference in it stays a name.
+      const drawn = (r.text ?? []).some((el) => typeof el !== 'string') && !(r.text ?? []).some((el) => (el as { i?: string }).i === 'q');
+      const look = { highlight: (await r.getHighlightColor()) ?? undefined, ...(drawn ? { text: r.text } : {}) };
+      ctx.refLookCache.set(id, look);
+      return look;
+    } catch {
+      unsure = true;
+      return undefined;
+    }
+  };
+  const all = await collectBody(plugin, doc, ref, refHidden, {
     alias,
     remLink,
     gone: (id) => gone.has(id),
     missing: (id) => missing.add(id),
-    ...(rich ? { linkUrl, refHighlight } : {}),
+    unsure: () => (unsure = true),
+    tagName,
+    linkUrl,
+    target,
+    // One by one, these look-ups were most of the time that a preview took, above all the wait for a rem that is gone.
+    prepare: async (bullets: PluginRem[]) => {
+      const elements = bullets.flatMap((r) => [...(r.text ?? []), ...(r.backText ?? [])]) as { i?: string; _id?: string; qId?: string }[];
+      const refs = new Set(elements.flatMap((el) => (el?.i === 'q' && el._id ? [el._id] : [])));
+      const links = new Set(elements.flatMap((el) => (el?.i === 'm' && el.qId ? [el.qId] : [])));
+      await Promise.all([...[...refs].map(async (id) => (await lookup(id)) && target(id)), ...[...links].map(linkUrl)]);
+    },
   });
-  // What is written: nothing hidden, no lines of the pages inside this one, and an empty bullet only above a
-  // line that is written, to keep that line in its place.
-  const lines: NoteLine[] = [];
-  for (const l of [...all].reverse()) {
-    if (l.hidden || l.nested) continue;
-    if (!isBlankLine(l) || (lines.length && lines[lines.length - 1].depth > l.depth)) lines.push(l);
-  }
-  lines.reverse();
+  const lines = all.filter((l) => !l.hidden);
+  const shown = lines.filter((l) => !l.unseen && !isBlankLine(l));
   // Whatever could not be read may be the user's — so a body read in part is never called empty or
   // abstract-only (that would offer its note for the trash); the build comes back held instead.
   const partial = unresolved.size > 0 || halfNames.size > 0 || missing.size > 0;
-  if (!lines.length && !partial) {
+  if (!shown.some(saysSomething) && !partial) {
     if (why) why.reason = 'empty';
     return null;
   }
@@ -2465,7 +2494,7 @@ export async function buildNoteForDoc(
   // would just echo the item's field back at it. Only user-written content earns a note. (A note that
   // was pushed for such a doc earlier is offered for the Zotero trash instead — R-031.)
   const abs = (abstract ?? '').trim();
-  if (!partial && abs && lines.length === 1 && lines[0].kind === 'bullet' && lines[0].text.trim() === abs) {
+  if (!partial && abs && shown.length === 1 && shown[0].text.trim() === abs) {
     if (why) why.reason = 'abstract-only';
     return null;
   }
@@ -2479,21 +2508,20 @@ export async function buildNoteForDoc(
   // one. Every other order-sensitive comparison in this file is normalized the same way.
   // The doc's own hidden References portal "references" it only because its search names the doc,
   // so it is left out — but kept aside for `legacyHashes`.
-  const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name);
+  const byName = (a: { name: string; url?: string }, b: { name: string; url?: string }) =>
+    a.name.localeCompare(b.name) || (a.url ?? '').localeCompare(b.url ?? '');
   const referencedBy: { name: string; url?: string }[] = [];
   const hiddenBacklinks: { name: string; url?: string }[] = [];
   try {
-    const back = (await doc.remsReferencingThis()) ?? [];
-    const seenRefs = new Set<string>();
-    for (const r of back) {
-      if (!r?._id || seenRefs.has(r._id)) continue;
-      seenRefs.add(r._id);
-      const n = (await readRichText(plugin, r.text)).text.trim();
-      if (!n) continue;
-      const entry = { name: n, url: ctx.kbId ? remnoteDeepLink(ctx.kbId, r._id, n) : undefined };
-      if (await isSearchPortal(r)) hiddenBacklinks.push(entry);
-      else referencedBy.push(entry);
-    }
+    const back = new Map(((await doc.remsReferencingThis()) ?? []).filter((r) => r?._id).map((r) => [r._id, r]));
+    await Promise.all(
+      [...back.values()].map(async (r) => {
+        const n = (await readRichText(plugin, r.text)).text.trim();
+        if (!n) return;
+        const entry = { name: n, url: ctx.kbId ? remnoteDeepLink(ctx.kbId, r._id, n) : undefined };
+        (await isSearchPortal(r) ? hiddenBacklinks : referencedBy).push(entry);
+      })
+    );
     referencedBy.sort(byName);
   } catch {
     /* backlinks unavailable — omit the section */
@@ -2505,25 +2533,21 @@ export async function buildNoteForDoc(
     lines,
     referencedBy,
   };
-  const built = buildNote(src, probe?.hash);
+  const built = buildNote(src);
   const read = hashNoteSource(
     JSON.stringify([all.filter((l) => !l.hidden && l.text).map((l) => l.text), referencedBy.map((r) => r.name)])
   );
-  const differs = !!probe && probe.read !== read;
+  const differs = !!first && first.read !== read;
   // The hashes the same content had in the formats Remzot wrote before, so a caller can tell a note
   // that only needs re-rendering from one whose text changed. Newest first:
   //  · v0.3.0 (2026-11-05/06) — no hidden portal; every reference as its target's name (pins and
   //    aliases too), no cloze marks, no flashcard backs;
   //  · up to v0.2.7 — the same, plus the hidden References portal's lines and its backlink.
-  const asLegacy = (l: NoteLine): NoteLine => ({ ...l, text: l.legacyText ?? l.text });
-  const keptLegacy = (l: NoteLine) => !!(l.legacyText ?? l.text) || l.kind !== 'bullet';
-  const v030 = all.filter((l) => !l.hidden && keptLegacy(l)).map(asLegacy);
-  const v027 = all.filter(keptLegacy).map(asLegacy);
+  const v027 = all.map((l): NoteLine => ({ ...l, text: l.legacyText ?? l.text }));
+  const v030 = v027.filter((l) => !l.hidden);
   const legacyHashes = [
-    hashNoteSource(renderMarkdown({ ...src, lines: v030 }, true)),
-    hashNoteSource(
-      renderMarkdown({ ...src, lines: v027, referencedBy: [...referencedBy, ...hiddenBacklinks].sort(byName) }, true)
-    ),
+    hashNoteSource(hashedText({ ...src, lines: v030 })),
+    hashNoteSource(hashedText({ ...src, lines: v027, referencedBy: [...referencedBy, ...hiddenBacklinks].sort(byName) })),
   ].filter((h, i, a) => h !== built.hash && a.indexOf(h) === i);
   return {
     ...built,
@@ -2534,8 +2558,32 @@ export async function buildNoteForDoc(
     differs,
     legacyHashes,
     read,
-    nestedLines: all.filter((l) => l.nested && !l.hidden && l.text).length,
+    unsure,
   };
+}
+
+/** The same run, but with nothing kept of what the references, links and tags of a page point at. */
+const afresh = (ctx: SyncContext): SyncContext => ({ ...ctx, refNameCache: new Map(), refLookCache: new Map() });
+
+/**
+ * The second reading of a page whose note is about to be sent. It keeps nothing from the first: what is asked only once per
+ * run would be as empty the second time as it was the first (HX-02). When the two differ, the pages after this one
+ * ask anew as well.
+ */
+async function readAgain(
+  plugin: RNPlugin,
+  ctx: SyncContext,
+  doc: PluginRem,
+  name: string,
+  abstract: string | undefined,
+  first: NoteBuild | null
+): Promise<NoteBuild | null> {
+  const again = await buildNoteForDoc(plugin, afresh(ctx), doc, name, abstract, first);
+  if (again?.html !== first?.html) {
+    ctx.refNameCache.clear();
+    ctx.refLookCache.clear();
+  }
+  return again;
 }
 
 const quoted = (text: string): string => `"${text.length > 40 ? `${text.slice(0, 39)}…` : text}"`;
@@ -2598,7 +2646,7 @@ async function confirmNoUserNotes(
 ): Promise<boolean> {
   try {
     await doc.getChildrenRem();
-    return (await buildNoteForDoc(plugin, ctx, doc, name, false, undefined, abstract)) === null;
+    return (await buildNoteForDoc(plugin, afresh(ctx), doc, name, abstract)) === null;
   } catch {
     return false;
   }
@@ -2697,6 +2745,7 @@ export async function computeSyncPlan(
   let skippedInternal = 0;
   let notesHeldBack = 0;
   let notesTooLong = 0;
+  let looksUntold = 0;
   // What is behind the held-back notes: the rems that are missing, or the page itself when none is known.
   const behindHeld = new Set<string>();
   const holdNote = (shown: string, why: string, behind: string[]): void => {
@@ -2924,15 +2973,14 @@ export async function computeSyncPlan(
         }
       }
 
-      // Notes → Zotero (one-way, like tags). Detection is a HASH comparison, deliberately NOT a
-      // timestamp: rem.updatedAt advances on cross-device save (finding F1), and Zotero normalizes
-      // note HTML server-side, so neither the local clock nor the remote body is a trustworthy
-      // signal. We compare our own hash, carried inside the note itself — which is also why this
-      // needs no new powerup slot (slots are permanent — see the Gotchas).
+      // Notes → Zotero (one-way, like tags). The note is what it should be when it shows what the page shows
+      // (`sameLook`), and no timestamp is asked: rem.updatedAt advances on cross-device save (finding F1). What
+      // Zotero's editor has saved reads otherwise, so there the hash in the note decides, which tells only whether the
+      // page's text has changed. (It is in the note itself, so this needs no new powerup slot: those are permanent.)
       if (ctx.notesByParent) {
         try {
           const why: { reason?: NoNoteReason } = {};
-          const probe = await buildNoteForDoc(plugin, ctx, child, name, false, undefined, item.data.abstractNote, why);
+          const probe = await buildNoteForDoc(plugin, ctx, child, name, item.data.abstractNote, undefined, why);
           const existing = await ownNote(plugin, child, ctx.notesByParent.get(key));
           const resaved = existing?.mark.resaved ? { resaved: true } : {};
           if (!probe) {
@@ -2960,20 +3008,26 @@ export async function computeSyncPlan(
               } else holdNote(shown, 'the doc read empty once, but not a moment later', [child._id]);
             }
           } else if (!probe.empty || probe.unresolved) {
-            const storedHash = existing?.mark.hash ?? null;
-            // Matching a hash this content had in an older format means the text is unchanged and only
-            // the rendering moved on (R-031's portal, the 2026-11-06 fidelity work): a one-time rewrite,
-            // not a sign of trouble. It is not worth an edit that the user may have made in Zotero.
-            const formatOnly = !!storedHash && probe.legacyHashes.includes(storedHash);
-            if (storedHash !== probe.hash && !(formatOnly && existing?.mark.resaved)) {
+            // The text the note was written from, in today's format or an older one, is still the page's: then only the
+            // look can differ. That isn't worth an edit that the user may have made in Zotero; and it must be told whole,
+            // and the same twice.
+            const formatOnly = !!existing && [probe.hash, ...probe.legacyHashes].includes(existing.mark.hash);
+            const inStep = !!existing && (existing.mark.resaved ? formatOnly : sameLook(existing.note, probe.html));
+            const nextTime = (what: string): void => {
+              looksUntold += 1;
+              if (looksUntold <= HELD_LOG_CAP) log?.log('plan', `  NOTE   "${shown}" left as it is — ${what}.`);
+            };
+            if (!inStep && formatOnly && probe.unsure) nextTime("RemNote didn't tell all of how it looks");
+            else if (!inStep) {
               const built = probe.unresolved
                 ? probe
-                : (await buildNoteForDoc(plugin, ctx, child, name, true, probe, item.data.abstractNote)) ?? {
+                : (await readAgain(plugin, ctx, child, name, item.data.abstractNote, probe)) ?? {
                     ...probe,
                     unresolved: 1, // the second reading found nothing at all
                     differs: true,
                   };
-              if (built.unresolved) {
+              if (formatOnly && !built.unresolved && !sameLook(built.html, probe.html)) nextTime('its look read differently a moment later');
+              else if (built.unresolved) {
                 // A linked rem or a bullet came back empty, so the "difference" may be nothing but the
                 // missing lines — never stage a note read like that (R-034). A link to a missing rem that
                 // RemNote did not mark as deleted keeps the note held back until the link is removed, or the
@@ -3005,9 +3059,7 @@ export async function computeSyncPlan(
                     'plan',
                     `  NOTE   "${shown}" — ${
                       formatOnly ? 'update note, format only' : existing ? 'update note' : 'create note'
-                    } (${built.lineCount} line(s)${
-                      built.nestedLines ? `; ${built.nestedLines} more in pages inside it are left out` : ''
-                    })${existing?.mark.resaved ? `, left unticked: the note ${existing.key} was opened or edited in Zotero since` : ''}.`
+                    } (${built.lineCount} line(s))${existing?.mark.resaved ? `, left unticked: the note ${existing.key} was opened or edited in Zotero since` : ''}.`
                   );
               }
             }
@@ -3209,6 +3261,11 @@ export async function computeSyncPlan(
       `${notesHeldBack} note(s) held back — part of the doc could not be read: RemNote is still loading, or a link points at a rem that is gone. If it stays so, mend that link or take it out, or press Sync twice on the paper's page, which sends its note as it reads.`
     );
   }
+  if (looksUntold)
+    log?.log(
+      'plan',
+      `${looksUntold} note(s) left as they are — RemNote didn't tell how their page looks, or told it otherwise a moment later; the next sync compares them again. If it stays so, press Sync on the paper's page, which sends its note as it reads.`
+    );
   if (tagPushesHeldBack > HELD_LOG_CAP)
     log?.log('plan', `  … (${tagPushesHeldBack - HELD_LOG_CAP} more held-back tag pushes not individually listed)`);
   const tagPushesSuspect = tagReadsFailed >= TAG_READS_SUSPECT;
@@ -3228,7 +3285,7 @@ export async function computeSyncPlan(
 
   log?.log(
     'plan',
-    `Plan summary → create=${toCreate.length}, update=${toUpdate.length}, match=${toMatch.length} (finish=${toFinish}), push=${toPushTags.length} (byPropertyEditOnly=${pushesFromRowsOnly}, removing=${pushesRemoving}), tagPushesHeldBack=${tagPushesHeldBack} (readsFailed=${tagReadsFailed}), tagPushesSuspect=${tagPushesSuspect}, notes=${toPushNotes.length} (formatOnly=${formatOnlyNotes}), notesToTrash=${toTrashNotes.length}, notesHeldBack=${notesHeldBack}, notesTooLong=${notesTooLong}, delete=${finalDelete.length}, skippedInternal=${skippedInternal}, emptyLibrarySkippedDeletes=${emptyLibrarySkippedDeletes}, partialFetchSkippedDeletes=${partialFetchSkippedDeletes}, notesSuspect=${!!notesSuspect}.`
+    `Plan summary → create=${toCreate.length}, update=${toUpdate.length}, match=${toMatch.length} (finish=${toFinish}), push=${toPushTags.length} (byPropertyEditOnly=${pushesFromRowsOnly}, removing=${pushesRemoving}), tagPushesHeldBack=${tagPushesHeldBack} (readsFailed=${tagReadsFailed}), tagPushesSuspect=${tagPushesSuspect}, notes=${toPushNotes.length} (formatOnly=${formatOnlyNotes}), notesToTrash=${toTrashNotes.length}, notesHeldBack=${notesHeldBack}, looksUntold=${looksUntold}, notesTooLong=${notesTooLong}, delete=${finalDelete.length}, skippedInternal=${skippedInternal}, emptyLibrarySkippedDeletes=${emptyLibrarySkippedDeletes}, partialFetchSkippedDeletes=${partialFetchSkippedDeletes}, notesSuspect=${!!notesSuspect}.`
   );
 
   return {
@@ -3251,6 +3308,7 @@ export async function computeSyncPlan(
     duplicatesLeft,
     collectionsUnknown,
     notesHeldBack,
+    looksUntold,
     notesTooLong,
     notesSuspect,
     notesMissing,
@@ -3953,31 +4011,48 @@ export async function applySyncPlan(
   // Notes phase: write each item's Remnote notes to Zotero as a child note. Updates the note we
   // wrote before (identified by its marker) or creates one; never touches a hand-written note.
   //
-  // CREATES are batched at Zotero's 50-objects-per-request limit. This is what makes a first
-  // full-library run safe: one note per item unbatched is ~1,500 sequential POSTs, which is exactly
-  // the pattern that gets a client throttled. UPDATES stay one PATCH each ON PURPOSE — the batched
-  // update form is a full replace, so it would have to re-send `parentItem` or silently detach the
-  // note from its item. Every request also goes through zoteroFetch, which honours Backoff /
+  // Both go 50 a request, Zotero's limit. This is what makes a first full-library run safe: one
+  // note per request would be ~1,500 of them in a row, which is exactly the pattern that gets a
+  // client throttled. Every request also goes through zoteroFetch, which honours Backoff /
   // Retry-After, so throughput degrades gracefully instead of failing.
   let notesPushed = 0;
   let notesFailed = 0;
   const hasNote = (e: NotePushEntry) => !!e.noteKey && e.noteVersion !== undefined;
   const noteUpdates = selection.toPushNotes.filter(hasNote);
   const noteCreates = selection.toPushNotes.filter((e) => !hasNote(e));
-
-  for (const entry of noteUpdates) {
-    let ok = true;
-    try {
-      await pushNoteHtml(plugin, entry.noteKey!, entry.noteVersion!, entry.html, log);
-      await stampSynced(entry.rem);
-      notesPushed += 1;
-    } catch (err) {
-      ok = false;
-      notesFailed += 1;
-      log?.log('apply', `  NOTES FAILED "${entry.name}" (item ${entry.itemKey}): ${errMsg(err)}`);
+  /** What became of each note of a batch. */
+  const batchDone = async (batch: NotePushEntry[], results: NoteWriteResult[]): Promise<void> => {
+    for (let i = 0; i < batch.length; i += 1) {
+      const entry = batch[i];
+      const ok = results[i]?.ok === true;
+      if (ok) {
+        try {
+          await stampSynced(entry.rem);
+        } catch {
+          /* the per-doc stamp is cosmetic — never fail a successful push over it */
+        }
+        notesPushed += 1;
+      } else {
+        notesFailed += 1;
+        log?.log(
+          'apply',
+          `  NOTES FAILED "${entry.name}" (item ${entry.itemKey}): ${results[i]?.error ?? 'unknown'}`
+        );
+      }
+      onItemDone(entry.id, ok);
+      await yieldToHost();
     }
-    onItemDone(entry.id, ok);
-    await yieldToHost();
+  };
+
+  for (let from = 0; from < noteUpdates.length; from += ZOTERO_WRITE_BATCH) {
+    const batch = noteUpdates.slice(from, from + ZOTERO_WRITE_BATCH);
+    let results: NoteWriteResult[];
+    try {
+      results = await updateChildNotes(plugin, batch.map((e) => ({ key: e.noteKey!, version: e.noteVersion!, note: e.html })), log);
+    } catch (err) {
+      results = batch.map(() => ({ ok: false, error: errMsg(err) }));
+    }
+    await batchDone(batch, results);
   }
 
   // What was added to Zotero since the preview. A paper may have got its note from its page's own Sync, or on another
@@ -3986,7 +4061,7 @@ export async function applySyncPlan(
   let notesAsked = ctx.notesVersion;
   for (let from = 0; from < noteCreates.length; from += ZOTERO_WRITE_BATCH) {
     const batch = noteCreates.slice(from, from + ZOTERO_WRITE_BATCH);
-    let results: NoteCreateResult[];
+    let results: NoteWriteResult[];
     try {
       const added = await fetchAllNotes(plugin, log, undefined, undefined, notesAsked);
       notesAdded.push(...added.notes);
@@ -4008,34 +4083,15 @@ export async function applySyncPlan(
       log?.log('apply', `  NOTE BATCH FAILED: ${errMsg(err)}`);
       results = batch.map(() => ({ ok: false, error: errMsg(err) }));
     }
-    for (let i = 0; i < batch.length; i += 1) {
-      const entry = batch[i];
-      const ok = results[i]?.ok === true;
-      if (ok) {
-        try {
-          await stampSynced(entry.rem);
-        } catch {
-          /* the per-doc stamp is cosmetic — never fail a successful push over it */
-        }
-        notesPushed += 1;
-      } else {
-        notesFailed += 1;
-        log?.log(
-          'apply',
-          `  NOTES FAILED "${entry.name}" (item ${entry.itemKey}): ${results[i]?.error ?? 'unknown'}`
-        );
-      }
-      onItemDone(entry.id, ok);
-      await yieldToHost();
-    }
+    await batchDone(batch, results);
   }
 
   if (selection.toPushNotes.length > 0) {
     const throttle = zoteroThrottleReport();
     log?.log(
       'apply',
-      `notes: ${notesPushed} pushed (${noteCreates.length} created in batches of ` +
-        `${ZOTERO_WRITE_BATCH}, ${noteUpdates.length} updated), ${notesFailed} failed` +
+      `notes: ${notesPushed} pushed (${noteCreates.length} created and ${noteUpdates.length} updated, ` +
+        `${ZOTERO_WRITE_BATCH} a request), ${notesFailed} failed` +
         `${throttle.retries ? `, ${throttle.retries} throttle retry/retries` : ''}.`
     );
   }
@@ -4275,7 +4331,8 @@ export async function syncSingleItem(
  *     gone, and then the note would stay held for good (R-036, FX-02). It is sent as it reads: the next library sync
  *     offers it again once the rem is there. A page with nothing else to read has no note to send; there the link has to
  *     go (GX-02).
- *   - Zotero's editor has saved the page's note since: what the user may have written there would go (R-083).
+ *   - Zotero's editor has saved the page's note since: what the user may have written there would go (R-083). While the
+ *     page's text is the same, that is no question but a way to have the note written anew.
  */
 const askedOnPage = new Map<string, { what: string; at: number }>();
 const ASKED_MS = 10 * 60_000;
@@ -4357,18 +4414,14 @@ async function syncPage(
   }
 
   // NOTES: Remnote → Zotero, one-way. Unlike the bulk sync this pushes UNCONDITIONALLY rather
-  // than gating on the hash — it is a deliberate, single-item user action, so it doubles as the
-  // escape hatch for the bulk path's one blind spot (a formatting-only edit, e.g. ticking a todo,
-  // changes no text and so does not move the cheap hash). One item = one extra request.
+  // than only when the note differs — it is a deliberate, single-item user action. One item = one
+  // extra request.
   let notesPushed = '';
   let notesLeft = '';
   let notesProblem = '';
   try {
-    // Hash from the CHEAP pass so the marker stays comparable with computeSyncPlan's probe —
-    // otherwise the per-item Sync stamps a rich-pass hash the bulk detector can never match, and
-    // the item re-stages on every subsequent preview.
-    const probe = await buildNoteForDoc(plugin, ctx, rem, wantName, false, undefined, item.data.abstractNote);
-    const built = await buildNoteForDoc(plugin, ctx, rem, wantName, true, probe, item.data.abstractNote);
+    const probe = await buildNoteForDoc(plugin, ctx, rem, wantName, item.data.abstractNote);
+    const built = await readAgain(plugin, ctx, rem, wantName, item.data.abstractNote, probe);
     const held =
       probe && !built
         ? { ...probe, unresolved: probe.unresolved + 1, differs: true } // the second reading found nothing at all
@@ -4379,15 +4432,16 @@ async function syncPage(
     const canGo = !held || (onlyLinks && !held.empty);
     const toSend = built && !built.empty && !built.tooLong && canGo ? built.html : undefined;
     // Only ever replace a note WE wrote (marker-bearing); hand-written notes are untouched. One that Zotero's editor has
-    // saved since may hold something of the user's: it is replaced only if asked twice, and not at all while the page
-    // reads as it did when the note was written (R-083).
+    // saved since may hold something of the user's: it is replaced only if asked twice (R-083).
     const existing = toSend ? await ownNote(plugin, rem, await fetchItemChildNotes(plugin, key, log)) : undefined;
     const resaved = !!existing?.mark.resaved;
+    const sameText = resaved && !!probe && [probe.hash, ...probe.legacyHashes].includes(existing.mark.hash);
     const why = held ? [`${heldBackWhy(held)}${await whereLinked(plugin, rem, held.unresolvedIds)}`] : [];
     if (resaved) why.push('the note in Zotero was opened or edited there since Remzot wrote it');
-    const what = JSON.stringify([held ? [...held.unresolvedIds].sort() : [], resaved ? [existing.key, existing.version] : []]);
+    const what = JSON.stringify([held ? [...held.unresolvedIds].sort() : [], resaved ? [existing.key, existing.version, sameText] : []]);
     const before = askedOnPage.get(rem._id);
     const sure = before?.what === what && Date.now() - before.at < ASKED_MS;
+    const nothingElse = !pulled.length && !statusFilled && !pushed;
     askedOnPage.delete(rem._id);
     if (!canGo) {
       notesProblem = `held back the notes: ${why[0]}. ${
@@ -4395,10 +4449,14 @@ async function syncPage(
       }`;
     } else if (built?.tooLong) {
       notesProblem = `did not send the notes (${built.html.length} characters are too many for a Zotero note)`;
-    } else if (toSend && resaved && probe && [probe.hash, ...probe.legacyHashes].includes(existing.mark.hash)) {
+    } else if (toSend && sameText && !(sure && nothingElse)) {
+      // Only the look can differ, and nobody can tell whether it does. To replace a note that the user may have written in, the
+      // second press must have found nothing else to do, here and below: the user may well sync the page twice for another
+      // reason (HX-04). (A tag that RemNote can't read is none, or its page would never get there.)
+      askedOnPage.set(rem._id, { what, at: Date.now() });
       notesLeft =
-        "left its note in Zotero as it is: it was opened or edited there, and the page's text hasn't changed (to have it written anew, delete it there first)";
-    } else if (toSend && why.length && !sure) {
+        "left its note in Zotero as it is: it was opened or edited there, and the page's text hasn't changed. Press Sync again to replace that note with the page as it looks now";
+    } else if (toSend && why.length && !(sure && (nothingElse || !resaved))) {
       askedOnPage.set(rem._id, { what, at: Date.now() });
       notesProblem = `held back the notes: ${why.join(', and ')}. Press Sync again to ${
         resaved ? 'replace that note with the page as it reads now' : 'send them as they read now'

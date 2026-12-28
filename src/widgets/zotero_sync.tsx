@@ -250,7 +250,7 @@ export const ZoteroSync = () => {
             name: e.name || '(untitled)',
             detail: `${
               e.formatOnly
-                ? 'update Zotero note — format only, your text is unchanged'
+                ? 'update Zotero note — format only, the text of the page is unchanged'
                 : `${e.noteKey ? 'update' : 'create'} Zotero note`
             } — ${e.lineCount} line${e.lineCount === 1 ? '' : 's'}${
               e.resaved ? '; opened or edited in Zotero since: what you wrote there would be replaced' : ''
@@ -402,7 +402,7 @@ export const ZoteroSync = () => {
       const formatOnly = newPlan.toPushNotes.filter((e) => e.formatOnly).length;
       if (formatOnly) {
         parts.push(
-          `${formatOnly} of the note pushes only update the note's format — your text is unchanged; the Zotero note will look like the doc does in RemNote. A one-time update.`
+          `Only the look changes in ${formatOnly} of the note pushes, so that the note looks like its page in RemNote — the text of the page is unchanged.`
         );
       }
       const resaved = newPlan.toPushNotes.filter((e) => e.resaved).length;
@@ -454,6 +454,11 @@ export const ZoteroSync = () => {
           `${newPlan.notesHeldBack} note(s) held back — part of their doc couldn't be read (RemNote still loading, or a link to a missing rem); the Log lists them. If it stays so, press Sync twice on the paper's page: that sends its note as it reads.`
         );
       }
+      if (newPlan.looksUntold) {
+        parts.push(
+          `${newPlan.looksUntold} note(s) left as they are, since RemNote didn't tell how their page looks; the Log names them, and the next sync compares them again. If it stays so, press Sync on the paper's page: that sends its note as it reads.`
+        );
+      }
       if (newPlan.notesMissing) {
         parts.push(
           `Zotero names ${newPlan.notesMissing} note(s) that it didn't hand over; the Log has their keys. One of them may be the note of a page here, so new notes are left unticked: tick them if you know that it isn't.`
@@ -503,6 +508,7 @@ export const ZoteroSync = () => {
         !newPlan.tagPushesHeldBack &&
         !newPlan.tagsUnread &&
         !newPlan.notesHeldBack &&
+        !newPlan.looksUntold &&
         !newPlan.notesTooLong &&
         !newPlan.notesMissing &&
         !newPlan.collectionsUnknown &&

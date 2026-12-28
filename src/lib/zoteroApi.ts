@@ -888,8 +888,15 @@ export interface NoteCreateSpec {
   note: string;
 }
 
+/** A new text for a note that is there, whose version must still be this one. */
+export interface NoteUpdateSpec {
+  key: string;
+  version: number;
+  note: string;
+}
+
 /** Per-input outcome, index-aligned with the specs passed in. */
-export interface NoteCreateResult {
+export interface NoteWriteResult {
   ok: boolean;
   key?: string;
   version?: number;
@@ -904,25 +911,33 @@ export interface NoteCreateResult {
  * each of them flow-controlled by `zoteroFetch`. Results stay index-aligned so the caller can
  * still report per-item success in the UI.
  */
-export async function createChildNotes(
+export const createChildNotes = (plugin: RNPlugin, specs: NoteCreateSpec[], log?: SyncLog): Promise<NoteWriteResult[]> =>
+  // NO `collections` — child items cannot be in collections, and sending it detaches them.
+  writeNotes(plugin, specs.map((c) => ({ itemType: 'note', parentItem: c.parentItem, note: c.note, tags: [] })), 'created', log);
+
+/**
+ * Write MANY notes anew, 50 a request as well: one by one, the 650 that got their page's look in December 2026 would have
+ * taken eight minutes. An object with a `key` changes only what it names (Zotero's server does the same as for a PATCH;
+ * tried live, 2026-12-27): the note keeps its item, its tags and its dates. One that was edited in Zotero since `version`
+ * is refused by itself, and the others go through.
+ */
+export const updateChildNotes = (plugin: RNPlugin, specs: NoteUpdateSpec[], log?: SyncLog): Promise<NoteWriteResult[]> =>
+  writeNotes(plugin, specs.map(({ key, version, note }) => ({ key, version, note })), 'updated', log);
+
+/** POST notes to /items, 50 a request, and tell what became of each. */
+async function writeNotes(
   plugin: RNPlugin,
-  specs: NoteCreateSpec[],
+  objects: Record<string, unknown>[],
+  done: 'created' | 'updated',
   log?: SyncLog
-): Promise<NoteCreateResult[]> {
-  const out: NoteCreateResult[] = specs.map(() => ({ ok: false, error: 'not attempted' }));
-  if (!specs.length) return out;
+): Promise<NoteWriteResult[]> {
+  const out: NoteWriteResult[] = objects.map(() => ({ ok: false, error: 'not attempted' }));
+  if (!objects.length) return out;
   const { userId, headers } = await readZoteroCreds(plugin, log);
   const url = `${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}/items`;
 
-  for (let start = 0; start < specs.length; start += ZOTERO_WRITE_BATCH) {
-    const chunk = specs.slice(start, start + ZOTERO_WRITE_BATCH);
-    const payload = chunk.map((c) => ({
-      itemType: 'note',
-      parentItem: c.parentItem,
-      note: c.note,
-      tags: [],
-      // NO `collections` — child items cannot be in collections, and sending it detaches them.
-    }));
+  for (let start = 0; start < objects.length; start += ZOTERO_WRITE_BATCH) {
+    const chunk = objects.slice(start, start + ZOTERO_WRITE_BATCH);
     let res: Response;
     try {
       res = await zoteroFetch(url, {
@@ -930,9 +945,9 @@ export async function createChildNotes(
         headers: {
           ...headers,
           'Content-Type': 'application/json',
-          'Zotero-Write-Token': makeWriteToken(),
+          ...(done === 'created' ? { 'Zotero-Write-Token': makeWriteToken() } : {}), // a version guards an update
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(chunk),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -941,7 +956,8 @@ export async function createChildNotes(
       continue;
     }
     if (!res.ok) {
-      const msg = `HTTP ${res.status} ${res.statusText}`;
+      const why = (await res.text().catch(() => '')).trim().slice(0, 200) || res.statusText;
+      const msg = `HTTP ${res.status} ${why}`;
       for (let j = 0; j < chunk.length; j += 1) out[start + j] = { ok: false, error: msg };
       log?.log('apply', `  note batch ${start}-${start + chunk.length - 1} failed: ${msg}`);
       continue;
@@ -952,9 +968,9 @@ export async function createChildNotes(
       failed?: Record<string, { code?: number; message?: string }>;
     };
     try {
-      body = await res.json();
+      body = (await res.json()) ?? {};
     } catch (err) {
-      // Zotero took the batch, but its answer can't be read: the notes are probably there. The next Get finds them.
+      // Zotero took the batch, but its answer can't be read: the notes are probably written. The next Get finds them.
       const msg = `Zotero's answer could not be read (${err instanceof Error ? err.message : String(err)}); the note may be there all the same`;
       for (let j = 0; j < chunk.length; j += 1) out[start + j] = { ok: false, error: msg };
       log?.log('apply', `  note batch ${start}-${start + chunk.length - 1}: ${msg}.`);
@@ -975,7 +991,12 @@ export async function createChildNotes(
         const f = body.failed?.[idx];
         out[start + j] = {
           ok: false,
-          error: f ? `${f.code ?? ''} ${f.message ?? ''}`.trim() : 'no result returned',
+          error:
+            f?.code === 412
+              ? 'Zotero has a newer version of it than the preview saw: it was edited there since, or this Apply has just written it and the answer was lost — run "Get from Zotero" again'
+              : f
+              ? `${f.code ?? ''} ${f.message ?? ''}`.trim()
+              : 'no result returned',
         };
       }
     }
@@ -983,7 +1004,7 @@ export async function createChildNotes(
       'apply',
       `  note batch ${start}-${start + chunk.length - 1}: ${
         chunk.filter((_, j) => out[start + j].ok).length
-      }/${chunk.length} created.`
+      }/${chunk.length} ${done}.`
     );
   }
   return out;

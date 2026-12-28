@@ -53,15 +53,23 @@ else through a row in the preview.
 > with the set derived from Remnote (replace-exactly) — any tag that exists only on the Zotero side is
 > removed. Be careful.
 
-**Notes.** What you write in an item's document is copied to Zotero as **one child note** of that item. Remzot
-marks the note as its own, replaces it whenever your text changes, and never touches a note you wrote in Zotero.
-Edit it in Remnote. If you edit it in Zotero, Remzot replaces it only when you say so: once your text in Remnote
-changes, its row in the preview starts unticked, and the page's *Sync* asks first. The same goes for a note with a
-picture that you only opened in Zotero, since Zotero saves it then. To keep a note as your own, delete its last line,
-`remzot:…`; the document then gets a new one. When nothing of yours is left in a document, the sync offers to move its
-note to Zotero's trash (unticked). A note whose document links to a bullet Remnote can't find is held back, and the Log
-says where that link is: mend it or take it out, or press *Sync* twice on the item's page to send the rest of the note
-as it reads.
+**Notes.** What you write in an item's document is copied to Zotero as **one child note** of that item, as close to 1:1
+as a Zotero note can be: the whole outline with its headings, numbers, to-dos, quotes, code, dividers and gaps,
+formulas (`\ce{…}` included), pictures in their size, links, tags and colours, flashcards with their arrows and hints,
+what a portal shows, and the pages inside the document. The document's properties stay out, since Zotero has them itself.
+What can't be the same: Zotero folds nothing and numbers every level 1, 2, 3, and Remnote doesn't tell plugins which
+choice of a multiple-choice card is the right one, nor what a theme or custom CSS changes.
+
+Remzot marks the note as its own, replaces it whenever the document changes, be it the text or only the look (a ticked
+box, a new heading), and never touches a note you wrote in Zotero. Edit it in Remnote. If you edit it in Zotero,
+Remzot replaces it only when you say so: once your text in Remnote changes, its row in the preview starts unticked,
+and *Sync* on the item's page replaces it when you press it twice, the second time with nothing else left to sync. The
+same goes for a note with a picture that you only opened in Zotero, since Zotero saves it then (and drops the links of
+its pictures). For such notes a change of the look alone is no longer offered. To keep a note as your own, delete its
+last line, `remzot:…`; the document then gets a new one. When nothing of yours is left in a document, the sync offers
+to move its note to Zotero's trash (unticked). A note whose document links to a bullet Remnote can't find is held back,
+and the Log says where that link is: mend it or take it out, or press *Sync* twice on the item's page to send the rest of
+the note as it reads.
 
 **Papers.** *Add* in the on-page menu and *Convert Inline Citations* create items in Zotero, and *Add* files one
 Zotero has already in the collection you pick (both below).

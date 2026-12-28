@@ -1,25 +1,20 @@
 /**
  * Remnote notes -> Zotero child-note serialization.
  *
- * ONE-WAY, Remnote -> Zotero (like tags). The layout follows the Markdown mirror at
- * /Volumes/extSSD/Projects/Remnote-plugins/remnote-offline (READER_CONTRACT v7): first line is the
- * citekey hyperlinked to the doc's RemNote deep link, body bullets nested 2 spaces per level,
- * headings as #/##/###, todos as [ ]/[x], portals as "Query/portal:", and a trailing
- * "Referenced by" section. Per mo's decisions (2026-09-01): entire body verbatim (abstract
- * included), rendered to real HTML, `^remId` anchors DROPPED, Referenced by KEPT. The one thing
- * left out is RemNote's hidden References portal (see `isSearchPortal`) — it is not body content.
- * Each line reads as RemNote draws it (mo, 2026-11-06): an aliased reference as its alias, a pin as
- * 📌, clozes as {{…}}, a flashcard's back after its arrow, tags as chips, and RemNote's formatting
- * and colours — see `richTextToHtml` and `collectBody`.
+ * ONE-WAY, Remnote -> Zotero (like tags), and as close to 1:1 as Zotero's notes allow (mo, 2026-11-06 and
+ * 2026-12-27): the first line is the citekey, hyperlinked to the page in RemNote; then all of the page in its own
+ * outline, each bullet as RemNote draws it, with the pages inside it written out in their places; then what refers to
+ * the page, under "Referenced by". See `collectBody`, `richTextToHtml` and `renderHtml`. Left out are the page's
+ * properties, which Zotero has itself, and RemNote's hidden References portal (`isSearchPortal`), which is no content.
  *
- * CHANGE DETECTION: we hash the SOURCE markdown and append the hash to the note as a visible
- * trailing marker. Zotero sanitizes and normalizes note HTML server-side ("the string you GET
- * back can differ from the string you POST"), so comparing rendered HTML would produce a
- * permanent phantom diff -- the same failure mode that bit the link/DOI/name fields three times.
- * Hashing the source sidesteps it, and keeping the hash IN the note means no new powerup slot
- * (slots are permanent -- see the Gotchas in CLAUDE.md).
+ * CHANGE DETECTION: the note in Zotero is compared with the one that would be written now (`sameLook`), since Zotero's
+ * web API gives a note back as it was sent, if it was sent as the server keeps it (`asKept`). Zotero's editor writes a
+ * note anew when it saves it. For such a note there is the hash of the page's text (`hashedText`), in the note's last
+ * line: it tells whether the text has changed since, and makes the note known as Remzot's (`readNoteMark`). Keeping it IN
+ * the note means no new powerup slot (slots are permanent -- see the Gotchas in CLAUDE.md).
  */
 import { PORTAL_TYPE, RNPlugin, RichTextInterface, RemType } from '@remnote/plugin-sdk';
+import { texForZotero } from './tex';
 
 /** A Rem handle. The SDK exports the single-Rem type as PluginRem (the class is RemObject). */
 type AnyRem = any;
@@ -45,13 +40,20 @@ export const extractNoteHash = (noteHtml: string): string | null => {
   return m ? m[1].toLowerCase() : null;
 };
 
-/** The rem that the first link to RemNote in a note's HTML opens, '' when there is none. */
-const firstRemLinked = (html: string): string =>
-  /\bhref="https:\/\/www\.remnote\.com\/w\/[^"/]+\/(?:[^"/]*-)?([^"/-]+)"/.exec(html)?.[1] ?? '';
-
-/** The page a note was written from: the rem its first line links to (`remnoteDeepLink`), '' when that isn't a link. */
+/** The page a note was written from: the rem that its first line begins with a link to (`remnoteDeepLink`), '' when it doesn't. */
 export const noteSourcePage = (noteHtml: string): string =>
-  /^\s*<p>\s*<a href="https:\/\/www\.remnote\.com\//.test(noteHtml || '') ? firstRemLinked(noteHtml) : '';
+  /^\s*<(?:p|h\d)\b[^>]*>(?:\s|<(?:strong|em|u|s|span)\b[^>]*>)*<a\b[^>]*\bhref="https:\/\/www\.remnote\.com\/w\/[^"/]+\/(?:[^"/]*-)?([^"/-]+)"/.exec(
+    noteHtml || ''
+  )?.[1] ?? '';
+
+/** The pages that lines outside every list and quote begin with a link to: one is the title's, unless the user took that out. */
+const titlesIn = (html: string): string[] => {
+  let depth = 0;
+  return [...html.matchAll(/<(\/?)(?:ul|ol|blockquote|table)\b[^>]*>|<(p|h\d)\b[^]*?<\/\2>/gi)].flatMap(([line, end]) => {
+    if (end !== undefined) depth += end ? -1 : 1;
+    return (end === undefined && !depth && noteSourcePage(line)) || [];
+  });
+};
 
 /** The mark, wherever it stands in a note. */
 export const MARK_RE = /\bremzot:([0-9a-f]{8,32})\b/gi;
@@ -60,8 +62,8 @@ export const MARK_RE = /\bremzot:([0-9a-f]{8,32})\b/gi;
 export interface NoteMark {
   /** The hash of the text it was written from. */
   hash: string;
-  /** The page it was written from, by its title's link; '' if there is none. */
-  page: string;
+  /** The page it was written from, by its title's link; none if there is no such link, several if the user added lines like it. */
+  pages: string[];
   /** Zotero's editor has saved it since: it was edited there, or opened with a picture in it. */
   resaved: boolean;
 }
@@ -72,18 +74,18 @@ export interface NoteMark {
  * Zotero's editor puts a note into a frame of its own when it saves it, and the mark is no longer the last thing in it.
  * Until 2026-12-26 such a note passed for one of the user's, and its page got a second one (R-083). The editor saves when
  * the note is edited, and already when one with a picture is opened, since it takes the picture in; the two can't be told
- * apart. In the frame the user may have written anywhere, above the title and behind the mark too. So there the mark alone
- * says that the note is Remzot's, and the first link to RemNote, which is the title's, whose it is. That takes in a note of
- * the user's that quotes a whole Remzot note; so a `resaved` note is never replaced unasked. Without the mark it is the
- * user's.
+ * apart. In the frame the user may have written anywhere, above the title and behind the mark too, or have taken the title
+ * out. So there the mark alone says that the note is Remzot's, and a title, wherever it stands, whose it is; not the first
+ * link to RemNote, which can be a reference in the text (HX-11). That takes in a note of the user's that quotes a whole
+ * Remzot note; so a `resaved` note is never replaced unasked. Without the mark it is the user's.
  */
 export const readNoteMark = (noteHtml: string): NoteMark | null => {
   const html = (noteHtml || '').trim();
   const hash = extractNoteHash(html);
-  if (hash) return { hash, page: noteSourcePage(html), resaved: false };
+  if (hash) return { hash, pages: [noteSourcePage(html)].filter(Boolean), resaved: false };
   const inside = /^<div\b[^>]*\bdata-schema-version=[^>]*>([\s\S]*)<\/div>$/i.exec(html)?.[1] ?? '';
   const mark = [...inside.matchAll(MARK_RE)].pop();
-  return mark ? { hash: mark[1].toLowerCase(), page: firstRemLinked(inside), resaved: true } : null;
+  return mark ? { hash: mark[1].toLowerCase(), pages: titlesIn(inside), resaved: true } : null;
 };
 
 /**
@@ -139,24 +141,34 @@ const FMT = {
   CLOZE: 'cId',
   /** A REM id, not a URL: for a web link, a Link rem whose address is its URL property. */
   INLINE_LINK: 'qId',
+  /** The address itself, as RemNote has stored web links since 2026 (the SDK's list lacks it), and long ago. */
+  INLINE_LINK_URL: 'iUrl',
   DEPRECATED_LINK: 'url',
+  /** What helps with a cloze, or with a card's front or back. */
+  CLOZE_HINT: 'cloze-hint',
+  FRONT_HINT: 'card-hint-front',
+  BACK_HINT: 'card-hint-back',
 };
 
-/** What RemNote draws in place of a pinned highlight. */
+/** What RemNote draws in place of a pinned highlight, and before a PDF's highlight that stands on the page. */
 const PIN = '\u{1F4CC}';
+/** The icon of a page inside the page. */
+const PAGE = '\u{1F4C4}';
 
-/** The arrows RemNote draws between a flashcard's front and back. */
-const ARROW = { forward: '→', backward: '←', both: '↔' };
+/** The arrows RemNote draws between a flashcard's front and back, and those to the lines of one with several. */
+const ARROW = { forward: '→', backward: '←', both: '↔', none: '—' };
+const LINES_ARROW: typeof ARROW = { forward: '↓', backward: '↑', both: '↕', none: '—' };
 
 /**
- * RemNote's colour palette (light theme), read off its editor on 2026-11-06. A text run's highlight
- * (`h`) and text colour (`tc`) are 1–6; a rem's own highlight comes back by name.
+ * RemNote's colour palette (light theme), read off its editor on 2026-11-06, the last three on 2026-12-27. A text run's
+ * highlight (`h`) and text colour (`tc`) are 1–9; a rem's own highlight comes back by name.
  */
-const RN_COLOUR_NAMES = ['red', 'orange', 'yellow', 'green', 'purple', 'blue'];
-const RN_HIGHLIGHT_CSS = ['#ffe5e9', '#ffe8dd', '#fff8d9', '#d1ffee', '#f6ebff', '#d4f0ff'];
-const RN_TEXT_CSS = ['#e6193f', '#ff8d1f', '#ffc002', '#00b16f', '#9b52ff', '#4b73ff'];
+const RN_COLOUR_NAMES = ['red', 'orange', 'yellow', 'green', 'purple', 'blue', 'gray', 'brown', 'pink'];
+const RN_HIGHLIGHT_CSS = ['#ffe5e9', '#ffe8dd', '#fff8d9', '#d1ffee', '#f6ebff', '#d4f0ff', '#f1f1ef', '#f4eeee', '#faf1f5'];
+const RN_TEXT_CSS = ['#e6193f', '#ff8d1f', '#ffc002', '#00b16f', '#9b52ff', '#4b73ff', '#787891', '#a52a2a', '#ff0eb0'];
 /** RemNote draws a rem's tags as grey chips beside it. */
 const TAG_CHIP_CSS = '#eceef4';
+const chip = (html: string): string => `<span style="background-color: ${TAG_CHIP_CSS}">${html}</span>`;
 
 /** A RemNote colour — palette number, colour name or CSS colour — as CSS; undefined if there is none. */
 export const remnoteColour = (v: unknown, palette: string[]): string | undefined => {
@@ -205,21 +217,32 @@ export interface PlainOptions {
   gone?: (remId: string) => boolean;
 }
 
-/** Options for the HTML rendering. HTML is never hashed, so these lookups can't move a note. */
+/** Options for the HTML rendering. HTML is never hashed, so these lookups can't move a note's hash. */
 export interface HtmlOptions {
   alias?: AliasResolver;
-  /** A RemNote link to a rem (references, pins, tags); undefined when the knowledge base is unknown. */
+  /** A RemNote link to a rem (references, pins, tags, pages); undefined when the knowledge base is unknown. */
   remLink?: (remId: string, name?: string) => string | undefined;
-  /** The web address behind an inline link: the URL of the Link rem it names. Rich pass only. */
+  /** The web address behind an inline link: the URL of the Link rem it names. */
   linkUrl?: (remId: string) => Promise<string | undefined>;
-  /** A referenced rem's own highlight — RemNote shows references to PDF highlights in it. Rich pass only. */
-  refHighlight?: (remId: string) => Promise<string | undefined>;
+  /**
+   * How a referenced rem looks: its own highlight, in which RemNote shows a reference to it, and its text when
+   * that is more than letters (a picture cut from a PDF, a formula).
+   */
+  target?: (remId: string) => Promise<{ highlight?: string; text?: RichTextInterface } | undefined>;
   /** As in `PlainOptions`. */
   gone?: (remId: string) => boolean;
+  /** The text stands inside a link already. */
+  noLinks?: boolean;
 }
 
 /** Options for `collectBody`: the HTML options, plus where to report what could not be read. */
 export interface CollectOptions extends HtmlOptions {
+  /** The name of a tag, '' for a powerup, which RemNote doesn't draw as one. */
+  tagName?: (tag: AnyRem) => Promise<string>;
+  /** Called once with the page's bullets, before they are drawn: time to look up what they refer to all at once. */
+  prepare?: (bullets: AnyRem[]) => Promise<void>;
+  /** Called when a question about how a bullet looks failed, and was taken for a no. */
+  unsure?: () => void;
   /**
    * Called for every part of the body that RemNote could not hand over: a bullet a rem lists as its
    * child that came back from no read, or the whole subtree when `getDescendants` fails. The lines
@@ -488,12 +511,46 @@ export const wholeRichText = async (plugin: RNPlugin, rt: RichTextInterface | un
   return missing.length ? null : text;
 };
 
+/** A text as HTML, with the line breaks, tabs and spaces that RemNote shows and HTML would swallow. */
+const textToHtml = (s: string): string =>
+  escapeHtml(s)
+    .replace(/\t/g, '    ')
+    .replace(/ {2}/g, ' \u00a0')
+    .replace(/\n /g, '\n\u00a0')
+    .replace(/\r?\n/g, '<br>');
+
+/** A code block, whose first line may be empty: HTML drops a line break right behind the tag. */
+const codeToHtml = (code: string): string => `<pre>${code.startsWith('\n') ? '\n' : ''}${escapeHtml(code)}</pre>`;
+
+/** What can't stand inside a line's text: a block formula and a code block. */
+const BLOCK = /(<pre[^>]*>[^]*?<\/pre>)/;
+
+/** Put a tag around a line's HTML: around each stretch of it, when a block stands in between. */
+const around = (html: string, open: string, close: string): string =>
+  html
+    .split(BLOCK)
+    .map((part, i) => (i % 2 || !part.trim() ? part : `${open}${part}${close}`))
+    .join('');
+
+/** A text without references as RemNote's `richText.toString` reads it: a formula's LaTeX, a picture's title or address. */
+const asRead = (rt: RichTextInterface): string =>
+  (rt as any[]).map((el) => (typeof el === 'string' ? el : el?.text ?? el?.title ?? el?.url ?? '')).join('').trim();
+
+/** A formula or a stretch of text in the colours RemNote gives it. */
+const coloured = (el: any, html: string): string => {
+  const colour = remnoteColour(el[FMT.TEXT_COLOR], RN_TEXT_CSS);
+  const ground = remnoteColour(el[FMT.HIGHLIGHT], RN_HIGHLIGHT_CSS);
+  const text = colour ? `<span style="color: ${colour}">${html}</span>` : html;
+  return ground ? `<span style="background-color: ${ground}">${text}</span>` : text;
+};
+
 /**
- * RichText -> inline HTML as RemNote draws it: bold/italic/underline/code/strikethrough, sub- and
- * superscript, highlight and text colours, clozes as `{{…}}`, inline links, references (linked back
- * to RemNote, in the highlight colour of a PDF highlight) and pins as a linked 📌. Every mark used is
- * in the Zotero note-editor schema (zotero/note-editor src/core/schema/marks.js), so nothing is
- * dropped when the note is edited there.
+ * RichText -> HTML as RemNote draws it: bold/italic/underline/code/strikethrough, sub- and superscript,
+ * highlight and text colours, clozes as `{{…}}`, hints, formulas, pictures in their size, line breaks, inline links,
+ * references (linked back to RemNote, in the colour of a PDF highlight, a picture as the picture) and pins as a
+ * linked 📌. Every mark used is in the Zotero note-editor schema (zotero/note-editor src/core/schema), so the editor
+ * keeps them when it saves the note, but for a picture's link, and a colour or a link on inline code. All of it stands
+ * inside a line but a block formula.
  */
 export const richTextToHtml = async (
   rt: RichTextInterface | undefined,
@@ -503,17 +560,18 @@ export const richTextToHtml = async (
   if (!rt || !Array.isArray(rt)) return '';
   const out: string[] = [];
   const cloze = clozeMarks(out);
+  const linked = (html: string, href?: string): string =>
+    href && !opts.noLinks ? around(html, `<a href="${escapeHtml(href)}">`, '</a>') : html;
   for (const el of rt as any[]) {
     cloze.at(el);
     if (typeof el === 'string') {
-      out.push(escapeHtml(el));
+      out.push(textToHtml(el));
       continue;
     }
     if (!el || typeof el !== 'object') continue;
     if (el.i === 'q') {
       if (el.pin) {
-        const pinHref = opts.remLink?.(el._id);
-        out.push(pinHref ? `<a href="${escapeHtml(pinHref)}">${PIN}</a>` : PIN);
+        out.push(linked(PIN, opts.remLink?.(el._id)));
         continue;
       }
       const name = await refText(el, ref, opts.alias);
@@ -523,16 +581,18 @@ export const richTextToHtml = async (
         out.push(`<em>${DELETED_BULLET}</em>:${deleted ? ` ${escapeHtml(deleted)}` : ''}`);
         continue;
       }
-      let piece = escapeHtml(name);
-      const href = name ? opts.remLink?.(el._id, name) : undefined;
-      if (href) piece = `<a href="${escapeHtml(href)}">${piece}</a>`;
-      const bg = opts.refHighlight ? remnoteColour(await opts.refHighlight(el._id), RN_HIGHLIGHT_CSS) : undefined;
-      if (bg && name) piece = `<span style="background-color: ${bg}">${piece}</span>`;
-      out.push(piece);
+      const target = opts.gone?.(el._id) ? undefined : await opts.target?.(el._id);
+      // An alias stands for the target; for one that is there no more RemNote draws, and reads, the target itself.
+      const itself = target?.text && (!isAliased(el) || name === asRead(target.text)) ? target.text : undefined;
+      const drawn = itself ? await richTextToHtml(itself, ref, { noLinks: true }) : textToHtml(name);
+      const bg = remnoteColour(target?.highlight, RN_HIGHLIGHT_CSS);
+      const piece = linked(drawn, opts.remLink?.(el._id, name));
+      if (drawn) out.push(bg ? around(piece, `<span style="background-color: ${bg}">`, '</span>') : piece);
       continue;
     }
     if (el.i === 'x') {
-      out.push(`<code>${escapeHtml(el.text ?? '')}</code>`);
+      const tex = escapeHtml(texForZotero(el.text ?? '').trim());
+      if (tex) out.push(el.block ? `<pre class="math">$$${tex}$$</pre>` : coloured(el, `<span class="math">$${tex}$</span>`));
       continue;
     }
     if (el.i === 'i') {
@@ -550,20 +610,24 @@ export const richTextToHtml = async (
         out.push('[image]');
         continue;
       }
-      out.push(`<img src="${escapeHtml(src)}" alt="${escapeHtml(el.title ?? '')}">`);
+      const size = ['width', 'height'].map((side) => (el[side] > 0 ? ` ${side}="${Math.round(el[side])}"` : '')).join('');
+      out.push(`<img src="${escapeHtml(src)}" alt="${escapeHtml(el.title ?? '')}"${size}>`);
       continue;
     }
     if (el.i === 'u') {
-      const label = escapeHtml(el.title || el.url || '');
-      out.push(el.url ? `<a href="${escapeHtml(el.url)}">${label}</a>` : label);
+      out.push(linked(escapeHtml(el.title || el.url || ''), el.url));
       continue;
     }
     if (el.i === 'a') {
-      out.push('[audio]');
+      out.push(linked('[audio]', el.url && resolveRemnoteFileUrl(el.url)));
+      continue;
+    }
+    if (el.i === 's') {
+      out.push(ARROW.forward); // a flashcard's delimiter that is left in a text
       continue;
     }
     if (el.i !== 'm' && el.i !== 'n') continue;
-    let piece = escapeHtml(el.text ?? '');
+    let piece = textToHtml(el.text ?? '');
     if (el[FMT.INLINE_CODE] || el[FMT.CODE]) piece = `<code>${piece}</code>`;
     if (el[FMT.BOLD]) piece = `<strong>${piece}</strong>`;
     if (el[FMT.ITALIC]) piece = `<em>${piece}</em>`;
@@ -571,22 +635,21 @@ export const richTextToHtml = async (
     if (el[FMT.STRIKETHROUGH]) piece = `<s>${piece}</s>`;
     if (el[FMT.SUBSCRIPT]) piece = `<sub>${piece}</sub>`;
     else if (el[FMT.SUPERSCRIPT]) piece = `<sup>${piece}</sup>`;
-    const colour = remnoteColour(el[FMT.TEXT_COLOR], RN_TEXT_CSS);
-    if (colour) piece = `<span style="color: ${colour}">${piece}</span>`;
-    const bg = remnoteColour(el[FMT.HIGHLIGHT], RN_HIGHLIGHT_CSS);
-    if (bg) piece = `<span style="background-color: ${bg}">${piece}</span>`;
+    // RemNote sets a hint apart from the sentence that it stands in: "catalyst(speeds up a reaction)".
+    if (el[FMT.CLOZE_HINT]) piece = `<span style="color: ${remnoteColour('gray', RN_TEXT_CSS)}"><em>(${piece})</em></span>`;
+    else if (el[FMT.FRONT_HINT] || el[FMT.BACK_HINT]) piece = ` ${chip(`<em>${el[FMT.FRONT_HINT] ? '?←' : '→?'} ${piece}</em>`)}`;
+    piece = coloured(el, piece);
     // `qId` names a REM — for a web link, a Link rem holding the address. Until 2026-11-06 the id
     // itself went into href, so every such link was broken in Zotero.
     const linkId = el[FMT.INLINE_LINK];
-    const oldUrl = el[FMT.DEPRECATED_LINK];
+    const url = el[FMT.INLINE_LINK_URL] || el[FMT.DEPRECATED_LINK];
     const href =
       typeof linkId === 'string' && linkId
         ? (opts.linkUrl && (await opts.linkUrl(linkId))) || opts.remLink?.(linkId)
-        : typeof oldUrl === 'string' && oldUrl
-        ? oldUrl
+        : typeof url === 'string' && url
+        ? url
         : undefined;
-    if (href) piece = `<a href="${escapeHtml(href)}">${piece}</a>`;
-    out.push(piece);
+    out.push(linked(piece, href));
   }
   cloze.end();
   return out.join('');
@@ -594,32 +657,44 @@ export const richTextToHtml = async (
 
 /* --------------------------------------------------------------------- the doc body -- */
 
-/** One rendered body line. `kind` drives both the Markdown and the HTML rendering. */
+/** One bullet of a note. */
 export interface NoteLine {
+  /** How deep it stands in the page. */
   depth: number;
-  /** Plain text — this is what the Markdown rendering and therefore the HASH sees. */
+  /** Its text, which is what the hash sees. */
   text: string;
   /**
-   * The line as Remzot wrote it before 2026-11-06 (front only, every reference as its target's
+   * The text as Remzot wrote it before 2026-11-06 (front only, every reference as its target's
    * name, no cloze marks) — only for the hashes older notes carry (`buildNoteForDoc`).
    */
   legacyText?: string;
-  /** Inline HTML for the same content, as RemNote draws it (see `richTextToHtml`). */
+  /** What RemNote draws for it, as HTML (see `richTextToHtml`): a line, and at most a block formula or code block in it. */
   html: string;
-  kind: 'bullet' | 'heading' | 'todo-done' | 'todo-open' | 'portal' | 'document';
-  headingLevel?: 1 | 2 | 3;
-  url?: string;
+  /** It is numbered, not bulleted. */
+  numbered?: boolean;
+  /** The size of a heading, 1 to 6. */
+  heading?: number;
+  quote?: boolean;
+  /** A line across the page. */
+  divider?: boolean;
+  /** A portal: the bullets it shows stand under it. */
+  portal?: boolean;
+  /** A bullet that a portal shows. It is another page's, so it is written but not hashed. */
+  borrowed?: boolean;
+  /** An empty row that a tag put on a bullet and RemNote doesn't show (`Look.unseen`): not written, but hashed, as it always was. */
+  unseen?: boolean;
   /**
    * The line belongs to RemNote's hidden References portal (or sits under it). Never written to
    * Zotero; collected only so the hash notes had before these were skipped can be reproduced.
    */
   hidden?: boolean;
-  /** The line belongs to a page inside this page (rich pass only). Its text is hashed, but it isn't written. */
-  nested?: boolean;
 }
 
-/** An empty bullet. It is written when something lies under it, so that this keeps its place, but never hashed. */
-export const isBlankLine = (l: NoteLine): boolean => !l.text && l.kind === 'bullet';
+/** An empty bullet: a gap in the page, or, with something under it, a bullet that keeps this in its place. */
+export const isBlankLine = (l: NoteLine): boolean => !l.text && !l.html && !l.numbered && !l.divider && !l.portal;
+
+/** Is there more to a line than a gap, a divider or an empty portal, and does the page show it? */
+export const saysSomething = (l: NoteLine): boolean => !l.unseen && !!(l.text || l.html);
 
 export interface NoteSource {
   /** Citekey / doc name -- the note's first line, and therefore its Zotero title. */
@@ -667,22 +742,48 @@ export const isPropertyRem = async (rem: AnyRem): Promise<boolean> => {
   return false;
 };
 
+/** What makes a bullet look other than a plain one. RemNote keeps each as a powerup of its own, and answers one question at a time. */
+interface Look {
+  numbered: boolean;
+  /** A heading without a size of its own is drawn as plain text. */
+  heading?: number;
+  todo?: 'open' | 'done';
+  /** A page inside the page. */
+  page: boolean;
+  quote: boolean;
+  code: boolean;
+  divider: boolean;
+  /** Which way the bullet's own flashcard is asked, when it has a back. */
+  way?: string;
+  /** Those of RemNote's own marks that it shows as chips (`CHIPS`). */
+  marks: string[];
+  /** What is to be edited later. */
+  later: string;
+  highlight?: string;
+  /** A highlight of a PDF: RemNote puts a pin before it, which opens the PDF there. */
+  pinned: boolean;
+  tags: AnyRem[];
+  /** A property's row that RemNote doesn't show on the page (the day the bullet was tagged), and in which the user wrote nothing. */
+  unseen: boolean;
+}
+
+/** The codes of RemNote's own powerups that no question of the SDK's stands for. */
+const POWERUP = { DIVIDER: 'dv', EDIT_LATER: 'e', MULTIPLE_CHOICE: 'mc', PDF_HIGHLIGHT: 'n' };
+/** Those that RemNote shows as a chip beside a bullet. (It has more, for decks and templates; each would be one more question.) */
+const CHIPS = { x: 'Extra Card Detail', qx: 'Quiz Explanation', u: 'Disable Descendant Cards' };
+
 /**
- * Collect a doc's body as flat, depth-tagged lines.
- *
- * `rich` = false is the CHEAP pass used for hashing: one getDescendants() call plus local
- * rich-text flattening, no per-rem property round-trips. `rich` = true additionally resolves
- * heading level / todo state / sub-document links, and is only worth paying for on the items
- * whose hash actually changed.
+ * Collect a doc's body as flat, depth-tagged lines, each drawn as RemNote draws it (looked up in its editor on
+ * 2026-11-06 and 2026-12-27): numbers, headings, to-dos, quotes, code, dividers, pages inside the page with what is in
+ * them, the bullets that a portal shows, a flashcard's back or lines after its arrow, the letters of a multiple choice,
+ * the bullet's own highlight, a PDF highlight's pin, and its tags. One thing RemNote doesn't tell a plugin: which choice is
+ * the right one.
  *
  * Lines from RemNote's hidden References portal come back flagged `hidden`, their links resolved
  * through `refHidden` (default `ref`) so a caller can keep them out of its unreadable-link count.
  *
- * A line is drawn as RemNote draws it: a flashcard's back after its arrow, and — rich pass only, as
- * each costs a call per rem — the card's real direction, the rem's own highlight and its tags. The
- * hashed `text` takes the back with a plain → (direction, highlight and tags are HTML only, like
- * headings and todos). `legacyText` is the line as older notes had it. A line comes back if either
- * text is non-empty, or it is not a plain bullet; the caller picks per format.
+ * `text` is what the hash sees, the same since 2026-11-06: a flashcard's back after a plain →, and nothing of the look.
+ * `legacyText` is the line as older notes had it.
  *
  * Below the top level the walk follows `getDescendants()` — RemNote's complete answer, in document
  * order — and never a rem's own `children` list alone: RemNote fills that list only for rems it has
@@ -690,16 +791,12 @@ export const isPropertyRem = async (rem: AnyRem): Promise<boolean> => {
  * 316 rewrites of mo's main account's first 0.6.2 preview, 2026-12-01; R-062). Anything a rem lists
  * that no read returned goes to `opts.missing`. A top-level row holding nothing but a reference to a
  * deleted rem — a deleted property's row — is left out, as notes before 0.6.3 had it; what lies under
- * it is kept. An empty bullet comes back when it has something under it.
- *
- * Both passes give the same texts in the same order, so a caller can tell that one of them missed a line
- * (review F11). That is why the rich pass, too, reads the pages inside a page, as `nested` lines.
+ * it is kept.
  */
 export const collectBody = async (
   plugin: RNPlugin,
   doc: AnyRem,
   ref: RefResolver,
-  rich: boolean,
   refHidden: RefResolver = ref,
   opts: CollectOptions = {}
 ): Promise<NoteLine[]> => {
@@ -711,10 +808,8 @@ export const collectBody = async (
     opts.missing?.(doc._id);
     return [];
   }
-  const roots: AnyRem[] = [];
-  for (const c of children) {
-    if (!(await isPropertyRem(c))) roots.push(c);
-  }
+  const rows = await Promise.all(children.map(isPropertyRem));
+  const roots = children.filter((_, i) => !rows[i]);
 
   // One host call gets the whole subtree, in document order (RemNote collects it child list by child
   // list, then reads each rem, leaving out any read that fails). Each RemObject carries its true `parent`,
@@ -797,42 +892,132 @@ export const collectBody = async (
     return out;
   };
 
-  const lines: NoteLine[] = [];
-  const seen = new Set<string>();
-  // The cheap pass makes no lookups beyond names and aliases; the rich pass may follow links and
-  // read the highlight colour of what a reference points at.
-  const htmlOpts: HtmlOptions = rich ? opts : { alias: opts.alias, remLink: opts.remLink, gone: opts.gone };
-  const tagCache = new Map<string, string | null>(); // tag id → its chip label, or null for a powerup
-
-  /** A rem's user tags as RemNote's grey chips. Powerups (Todo, Header, PDF Highlight…) never show as chips. */
-  const tagChips = async (rem: AnyRem): Promise<string> => {
-    const chips: string[] = [];
-    for (const t of await swallow(Promise.resolve(rem.getTagRems?.()), [] as AnyRem[])) {
-      if (!t?._id) continue;
-      let label = tagCache.get(t._id);
-      if (label === undefined) {
-        const powerup = await swallow(Promise.resolve(t.isPowerup?.()), false);
-        const name = powerup ? '' : (await safeRichTextToString(plugin, t.text)).trim();
-        label = name ? `#${name}` : null;
-        tagCache.set(t._id, label);
-      }
-      if (!label) continue;
-      const href = opts.remLink?.(t._id, label.slice(1));
-      const inner = href ? `<a href="${escapeHtml(href)}">${escapeHtml(label)}</a>` : escapeHtml(label);
-      chips.push(`<span style="background-color: ${TAG_CHIP_CSS}">${inner}</span>`);
+  const ask = async <T,>(question: () => Promise<T> | undefined, no: T): Promise<T> => {
+    try {
+      return (await question()) ?? no;
+    } catch {
+      opts.unsure?.();
+      return no;
     }
-    return chips.join(' ');
+  };
+  const wayOf = (rem: AnyRem) => ask<string | undefined>(() => rem.getPracticeDirection?.(), undefined);
+  const lookOf = async (rem: AnyRem): Promise<Look> => {
+    const has = (code: string) => ask<boolean>(() => rem.hasPowerup?.(code), false);
+    const row = soleReference(rem.text);
+    const [numbered, size, status, page, quote, code, divider, marks, later, highlight, pinned, tags, place, way] = await Promise.all([
+      ask<boolean>(() => rem.isListItem?.(), false),
+      ask<string | undefined>(() => rem.getFontSize?.(), undefined),
+      // Not isTodo(): that says no for a to-do without a status, which RemNote draws with its box (live, 2026-12-27).
+      ask<string | undefined>(() => rem.getTodoStatus?.(), undefined),
+      ask<boolean>(() => rem.isDocument?.(), false),
+      ask<boolean>(() => rem.isQuote?.(), false),
+      ask<boolean>(() => rem.isCode?.(), false),
+      hasContent(rem.text) || hasContent(rem.backText) ? false : has(POWERUP.DIVIDER),
+      Promise.all(Object.entries(CHIPS).map(async ([mark, label]) => ((await has(mark)) ? [label] : []))),
+      ask<string>(() => rem.getPowerupProperty?.(POWERUP.EDIT_LATER, 'Message'), ''),
+      ask<string | undefined>(() => rem.getHighlightColor?.(), undefined),
+      has(POWERUP.PDF_HIGHLIGHT),
+      ask<AnyRem[]>(() => rem.getTagRems?.(), []),
+      row ? ask<number>(() => rem.positionAmongstVisibleSiblings?.(), 0) : 0,
+      hasContent(rem.backText) ? wayOf(rem) : undefined,
+    ]);
+    // RemNote also hides lines of the user's: a finished to-do while completed ones are collapsed, a bullet tagged with the
+    // one above it. So it must be a property's row, too (HX-01).
+    const ofProperty = async (): Promise<boolean> => {
+      const property = await plugin.rem.findOne(row._id);
+      return !!property && ((await property.isSlot()) || (await property.isPowerupSlot()));
+    };
+    const unseen = place < 0 && (await ask(ofProperty, false)) && (!hasContent(rem.backText) || (await isPropertyRem(rem)));
+    const heading = Number(/^H([1-6])$/.exec(size ?? '')?.[1]) || undefined;
+    const todo = status ? (status === 'Finished' ? 'done' : 'open') : undefined;
+    return { numbered, heading, todo, page, quote, code, divider, marks: marks.flat(), later, highlight, pinned, tags, unseen, way };
+  };
+  // The questions of a hundred bullets at once: RemNote answers thousands in the time that a few hundred take one by one.
+  const looks = new Map<string, Look>();
+  /** Those that are a line of the flashcard above them. A portal can be one, too. */
+  const answers = new Set<string>();
+  const lookAt = async (rems: AnyRem[]): Promise<void> => {
+    for (let i = 0; i < rems.length; i += 100)
+      await Promise.all(
+        rems.slice(i, i + 100).flatMap((r) => [
+          ask<boolean>(() => r.isCardItem?.(), false).then((yes) => yes && answers.add(r._id)),
+          r.type !== RemType.PORTAL && lookOf(r).then((look) => looks.set(r._id, look)),
+        ])
+      );
+  };
+  const bullets = roots.filter((r) => r?._id).map((r) => byId.get(r._id) ?? r);
+  for (const r of bullets) if (r.type !== RemType.PORTAL) bullets.push(...(kidsOf.get(r._id) ?? []));
+  await Promise.all([lookAt(bullets), opts.prepare?.(bullets)]);
+
+  const lines: NoteLine[] = [];
+  /** An icon that opens the bullet in RemNote. */
+  const iconOf = (rem: AnyRem, icon: string): string => {
+    const href = opts.remLink?.(rem._id);
+    return href ? `<a href="${escapeHtml(href)}">${icon}</a>` : icon;
   };
 
-  const walk = async (rem: AnyRem, depth: number, underHidden: boolean, isRoot: boolean, nested: boolean): Promise<void> => {
-    if (!rem?._id || seen.has(rem._id)) return;
-    seen.add(rem._id);
+  /** What RemNote draws beside a bullet as grey chips: its tags, marks of its own, and what is to be edited later. */
+  const chipsOf = async (look: Look): Promise<string[]> => {
+    const chips: string[] = [];
+    for (const t of look.tags) {
+      const name = t?._id ? await opts.tagName?.(t) : undefined;
+      if (!name) continue;
+      const href = opts.remLink?.(t._id, name);
+      const label = `#${escapeHtml(name)}`;
+      chips.push(chip(href ? `<a href="${escapeHtml(href)}">${label}</a>` : label));
+    }
+    chips.push(...look.marks.map(chip));
+    if (look.later.trim()) chips.push(chip(`✎ ${escapeHtml(look.later.trim())}`));
+    return chips;
+  };
+
+  /** A bullet as RemNote draws it. `kids` are the bullets under it, `letter` its own when it is one choice of several. */
+  const draw = async (rem: AnyRem, look: Look, kids: AnyRem[], letter: string): Promise<string> => {
+    let html = (await richTextToHtml(rem.text, ref, opts)).trim();
+    if (look.code && html) html = codeToHtml(await richTextToPlain(rem.text, ref, { alias: opts.alias, gone: opts.gone }));
+    // A concept is bold and a descriptor slanted; after it come its card's arrow and back, or the arrow to the lines under it.
+    if (rem.type === RemType.CONCEPT) html = around(html, '<strong>', '</strong>');
+    else if (rem.type === RemType.DESCRIPTOR) html = around(html, '<em>', '</em>');
+    const back = (await richTextToHtml(rem.backText, ref, opts)).trim();
+    if (back || kids.some((k) => answers.has(k._id))) {
+      const way = back ? look.way : await wayOf(rem);
+      const arrows = back ? ARROW : LINES_ARROW;
+      html = `${html} ${arrows[way as keyof typeof ARROW] ?? arrows.forward} ${back}`.trim();
+    }
+    const colour = remnoteColour(look.highlight ?? (look.pinned ? 'gray' : undefined), RN_HIGHLIGHT_CSS);
+    if (colour) html = around(html, `<span style="background-color: ${colour}">`, '</span>');
+    const box = look.todo && (look.todo === 'done' ? '☑' : '☐');
+    const page = look.page && !look.numbered && iconOf(rem, PAGE);
+    const pin = look.pinned && iconOf(rem, PIN);
+    return [letter && chip(letter), box, page, pin, html, ...(await chipsOf(look))].filter(Boolean).join(' ');
+  };
+
+  /** The letters of a multiple-choice question's choices, by their rems. */
+  const lettersOf = async (rem: AnyRem, kids: AnyRem[]): Promise<Map<string, string>> => {
+    const choices = kids.filter((k) => answers.has(k._id));
+    const asked = choices.length > 0 && (await ask<boolean>(() => rem.hasPowerup?.(POWERUP.MULTIPLE_CHOICE), false));
+    return new Map(asked ? choices.map((k, i) => [k._id, String.fromCharCode(65 + (i % 26))]) : []);
+  };
+
+  const seen = new Set<string>();
+  /** `under` says what the bullet stands under: the hidden portal, or a portal, which gives the children it shows (`shown`). */
+  const walk = async (
+    rem: AnyRem,
+    depth: number,
+    under: { hidden?: boolean; shown?: Map<string, AnyRem[]> },
+    isRoot: boolean,
+    letter = ''
+  ): Promise<void> => {
+    const borrowed = !!under.shown;
+    if (!rem?._id || (!borrowed && seen.has(rem._id))) return;
+    if (!borrowed) seen.add(rem._id);
 
     // RemNote's hidden References portal — and any search portal — is still walked, flagged, never pushed,
     // so the hash a note carried before these were skipped can be reproduced (see `buildNoteForDoc`). A
     // portal whose kind can't be read might be one: the note is held rather than risk pushing it.
-    let hidden = underHidden;
-    if (!hidden && rem.type === RemType.PORTAL) {
+    const portal = rem.type === RemType.PORTAL;
+    let hidden = !!under.hidden;
+    if (!hidden && portal) {
       const kind = await portalKind(rem);
       if (kind === 'unknown') {
         opts.missing?.(rem._id);
@@ -850,177 +1035,173 @@ export const collectBody = async (
     // highlights), so a failed read of one is still held back.
     const soleRef = !hidden ? soleReference(rem.text) : undefined;
     let orphanRow = false;
-    if (soleRef && isRoot && rem.type !== RemType.PORTAL && hasContent(rem.backText)) {
+    if (soleRef && isRoot && !portal && hasContent(rem.backText)) {
       // Decided on this lookup alone: `gone` follows the latest read of each target.
       await refHidden(soleRef._id, soleRef);
       orphanRow = !!opts.gone?.(soleRef._id);
     }
-    const front = orphanRow
-      ? ''
-      : (await richTextToPlain(rem.text, resolve, { alias: opts.alias, gone: opts.gone })).trim();
+    const plain: PlainOptions = { alias: opts.alias, gone: opts.gone };
+    const front = orphanRow ? '' : (await richTextToPlain(rem.text, resolve, plain)).trim();
     if (!orphanRow && soleRef && deletedTarget(soleRef, opts.gone) !== undefined) orphanRow = true;
-    let html = orphanRow || nested ? '' : (await richTextToHtml(rem.text, resolve, htmlOpts)).trim();
-    // A flashcard shows its back after an arrow; a concept's front in bold, a descriptor's in italic.
-    const backRt =
-      !orphanRow && rem.type !== RemType.PORTAL && Array.isArray(rem.backText) && rem.backText.length
-        ? rem.backText
-        : undefined;
-    const back = backRt ? (await richTextToPlain(backRt, resolve, { alias: opts.alias, gone: opts.gone })).trim() : '';
+    const back = orphanRow || portal ? '' : (await richTextToPlain(rem.backText, resolve, plain)).trim();
     const text = orphanRow ? '' : back ? `${front} ${ARROW.forward} ${back}`.trim() : front;
-    if (back && !nested) {
-      if (rem.type === RemType.CONCEPT) html = `<strong>${html}</strong>`;
-      else if (rem.type === RemType.DESCRIPTOR) html = `<em>${html}</em>`;
-      const dir = rich ? await swallow(Promise.resolve(rem.getPracticeDirection?.()), undefined as any) : undefined;
-      const arrow = dir === 'both' ? ARROW.both : dir === 'backward' ? ARROW.backward : ARROW.forward;
-      html = `${html} ${arrow} ${(await richTextToHtml(backRt, resolve, htmlOpts)).trim()}`.trim();
-    }
     // Before 2026-11-06: the front only, with every reference as its target's name. Looked up through
     // `refHidden`, which never counts an unreadable link — this text is never pushed.
     const legacyText = (await richTextToPlain(rem.text, refHidden, { legacy: true })).trim();
-    if (rich && !hidden && html) {
-      // A rem's own highlight colours its whole row in RemNote; its tags sit at the end.
-      const hl = remnoteColour(await swallow(Promise.resolve(rem.getHighlightColor?.()), undefined as any), RN_HIGHLIGHT_CSS);
-      if (hl) html = `<span style="background-color: ${hl}">${html}</span>`;
-      const chips = await tagChips(rem);
-      if (chips) html = `${html} ${chips}`;
+
+    const kids = under.shown?.get(rem._id) ?? (borrowed ? [] : await childrenOf(rem, hidden));
+    if (orphanRow && !kids.length) return; // it leaves no gap either
+    const look = hidden || portal ? undefined : looks.get(rem._id) ?? (await lookOf(rem));
+    // With something under it the row is written, and so it is in a portal, where RemNote shows it (live, 2026-12-27).
+    const unseen = !!look?.unseen && !borrowed && !kids.length;
+    const html = look && !orphanRow && !unseen ? await draw(rem, look, kids, letter) : '';
+    const told = { ...(hidden ? { hidden } : {}), ...(unseen ? { unseen } : {}) };
+    if (portal) lines.push({ depth, text, legacyText, html, portal, ...told });
+    else
+      lines.push({
+        depth,
+        text,
+        legacyText,
+        html,
+        ...told,
+        ...(look?.numbered ? { numbered: true } : {}),
+        ...(look?.heading ? { heading: look.heading } : {}),
+        ...(look?.quote ? { quote: true } : {}),
+        ...(look?.divider ? { divider: true } : {}),
+        ...(borrowed ? { borrowed } : {}),
+      });
+    if (portal && !hidden) await borrow(rem, depth + 1);
+    const letters = look ? await lettersOf(rem, kids) : undefined;
+    for (const kid of kids) await walk(kid, depth + 1, { hidden, shown: under.shown }, false, letters?.get(kid._id));
+  };
+
+  /** What a portal shows: bullets of other pages, without those folded in it. */
+  const borrow = async (portal: AnyRem, depth: number): Promise<void> => {
+    let shown: AnyRem[];
+    try {
+      shown = ((await portal.allRemInDocumentOrPortal?.()) ?? []).filter((r: AnyRem) => r?._id && r.type !== RemType.PORTAL);
+    } catch {
+      opts.missing?.(portal._id);
+      return;
     }
-    let kind: NoteLine['kind'] = 'bullet';
-    let headingLevel: NoteLine['headingLevel'];
-    let url: string | undefined;
-
-    if (rem.type === RemType.PORTAL) {
-      kind = 'portal';
-    } else if (rich && !hidden && !orphanRow && !nested) {
-      if (await swallow(Promise.resolve(rem.isTodo?.()), false)) {
-        const st = await swallow(Promise.resolve(rem.getTodoStatus?.()), undefined as any);
-        kind = st === 'Finished' ? 'todo-done' : 'todo-open';
-      } else if (await swallow(Promise.resolve(rem.isDocument?.()), false)) {
-        kind = 'document';
-      } else {
-        const fs = await swallow(Promise.resolve(rem.getFontSize?.()), undefined as any);
-        if (fs === 'H1' || fs === 'H2' || fs === 'H3') {
-          kind = 'heading';
-          headingLevel = fs === 'H1' ? 1 : fs === 'H2' ? 2 : 3;
-        }
-      }
-    }
-
-    const kids = await childrenOf(rem, hidden);
-    if (text || legacyText || kind !== 'bullet' || kids.length)
-      lines.push({ depth, text, legacyText, html, kind, headingLevel, url, ...(hidden ? { hidden } : {}), ...(nested ? { nested } : {}) });
-
-    // A heading RESETS indentation: its children restart at depth 0 rather than nesting under
-    // it. That is the mirror's behaviour (remnote_convert.py sets child_depth = 0 for headings),
-    // and matching it keeps our hash stable against the reference format.
-    const childDepth = kind === 'heading' ? 0 : depth + 1;
-    // The lines of a page inside this one are read but not written (`nested`).
-    for (const kid of kids) await walk(kid, childDepth, hidden, false, nested || kind === 'document');
+    await lookAt(shown);
+    const ids = new Set(shown.map((r) => r._id));
+    const under = new Map<string, AnyRem[]>();
+    for (const r of shown) if (ids.has(r.parent)) under.set(r.parent, [...(under.get(r.parent) ?? []), r]);
+    for (const r of shown) if (!ids.has(r.parent)) await walk(r, depth, { shown: under }, false);
   };
 
   // The top-level rems as getDescendants() returned them where it did: read after the whole subtree
   // was, their own `children` lists are the fullest.
-  for (const r of roots) await walk(byId.get(r?._id) ?? r, 0, false, true, false);
+  for (const r of roots) await walk(byId.get(r?._id) ?? r, 0, {}, true);
   return lines;
 };
 
 /* ------------------------------------------------------------------------ rendering -- */
 
 /**
- * Markdown in the mirror's shape.
- *
- * `forHash` emits a CANONICAL form that omits every URL. This matters: `docUrl` and the backlink
- * URLs are derived from the knowledge-base id, which is re-parsed from the address bar each run
- * and can legitimately be absent (e.g. the desktop app). If URLs were hashed, a run that failed to
- * resolve the kbId would change the hash of EVERY doc and re-push the entire library — then
- * re-push it again on switching back. The hash must depend only on the note's content.
+ * What of a note is hashed: its title, the text of the page's own bullets in their places, and what refers to the page.
+ * Nothing of the look is in it, and no link's address (a picture's is), since the links to RemNote need the id of the
+ * knowledge base, which can't always be told. Its form has been the same since 2026-11-06, so that another version of
+ * Remzot on another device reads the same hash in the note.
  */
-export const renderMarkdown = (src: NoteSource, forHash = false): string => {
-  const linkTitle = !forHash && src.docUrl;
-  const out: string[] = [linkTitle ? `[${src.title}](${src.docUrl})` : src.title, ''];
-  for (const l of src.lines) {
-    if (isBlankLine(l)) continue;
-    const pad = '  '.repeat(l.depth);
-    if (l.kind === 'heading') out.push(`${'#'.repeat(l.headingLevel ?? 1)} ${l.text}`);
-    else if (l.kind === 'todo-done') out.push(`${pad}- [x] ${l.text}`);
-    else if (l.kind === 'todo-open') out.push(`${pad}- [ ] ${l.text}`);
-    else if (l.kind === 'portal') out.push(`${pad}- \u{1F50E} Query/portal: ${l.text}`);
-    else out.push(`${pad}- ${l.text}`);
-  }
-  if (src.referencedBy.length) {
-    out.push('', '## Referenced by');
-    for (const r of src.referencedBy)
-      out.push(!forHash && r.url ? `- [${r.name}](${r.url})` : `- ${r.name}`);
-  }
+export const hashedText = (src: NoteSource): string => {
+  const out: string[] = [src.title, ''];
+  for (const l of src.lines)
+    if (!l.borrowed && (l.text || l.portal)) out.push(`${'  '.repeat(l.depth)}- ${l.portal ? '\u{1F50E} Query/portal: ' : ''}${l.text}`);
+  if (src.referencedBy.length) out.push('', '## Referenced by', ...src.referencedBy.map((r) => `- ${r.name}`));
   return out.join('\n').trim();
 };
 
+/** A line and the lines under it. */
+interface Row {
+  line: NoteLine;
+  kids: Row[];
+}
+
+/** The lines that are written, as a tree: what the page shows, without the gaps before the first of them and after the last. */
+const rowsOf = (all: NoteLine[]): Row[] => {
+  const lines = all.filter((l) => !l.hidden && !l.unseen);
+  while (lines.length && isBlankLine(lines[lines.length - 1])) lines.pop();
+  while (lines.length && isBlankLine(lines[0]) && !(lines[1]?.depth > lines[0].depth)) lines.shift();
+  const top: Row[] = [];
+  const open: Row[] = []; // the rows that the next line may stand under, outermost first
+  for (const line of lines) {
+    while (open.length && open[open.length - 1].line.depth >= line.depth) open.pop();
+    const row: Row = { line, kids: [] };
+    (open.length ? open[open.length - 1].kids : top).push(row);
+    open.push(row);
+  }
+  return top;
+};
+
+/** What stands in a line's list item: its HTML as it is where that will do, else paragraphs and blocks. */
+const contentOf = (l: NoteLine): string => {
+  // Zotero's headings hold neither a formula nor a picture nor code: such a one is written in bold.
+  const tag = l.heading && !/<pre|<span class="math">|<img /.test(l.html) ? `h${l.heading}` : '';
+  if (tag) return l.quote ? `<blockquote><${tag}>${l.html}</${tag}></blockquote>` : `<${tag}>${l.html}</${tag}>`;
+  const html = l.heading ? around(l.html, '<strong>', '</strong>') : l.html;
+  if (!l.quote && !BLOCK.test(html)) return html;
+  const blocks = html
+    .split(BLOCK)
+    .filter((part) => part.trim())
+    .map((part) => (BLOCK.test(part) ? part : `<p>${part.trim()}</p>`))
+    .join('');
+  return l.quote ? `<blockquote>${blocks}</blockquote>` : blocks;
+};
+
 /**
- * Zotero note HTML. Only tags in the note-editor ProseMirror schema are emitted (p, h1-h3, ul, li,
- * a, strong, em, u, s, sub, sup, code, and spans carrying a colour or background colour) so nothing
- * is dropped when the note is edited.
+ * Rows as lists. A numbered row and a bulleted one can't share a list, and a gap, a divider or a portal ends it: in RemNote,
+ * too, the numbers begin anew then. Several empty bullets one after the other are one gap.
+ */
+const listsOf = (rows: Row[]): string[] => {
+  const out: string[] = [];
+  let open = '';
+  const turnTo = (list: string): void => {
+    if (list === open) return;
+    if (open) out.push(`</${open}>`);
+    if (list) out.push(`<${list}>`);
+    open = list;
+  };
+  for (const { line, kids } of rows) {
+    const under = listsOf(kids);
+    if (line.portal) {
+      turnTo('');
+      if (under.length) out.push('<blockquote>', ...under, '</blockquote>');
+    } else if (line.divider || (isBlankLine(line) && !kids.length)) {
+      turnTo('');
+      if (line.divider) out.push('<hr>', ...under);
+      else if (out[out.length - 1] !== '<p></p>') out.push('<p></p>');
+    } else {
+      turnTo(line.numbered ? 'ol' : 'ul');
+      const item = `<li>${contentOf(line)}`;
+      if (under.length) out.push(item, ...under, '</li>');
+      else out.push(`${item}</li>`);
+    }
+  }
+  turnTo('');
+  return out;
+};
+
+/**
+ * A note as Zotero's server keeps it. It gives back all else as it was sent, but turns a control character, such as PDFs
+ * leave in highlights, into a space; and for half an emoji it refuses the whole request, with the 49 other notes in it
+ * (live, 2026-12-27).
+ */
+const asKept = (html: string): string =>
+  html.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').replace(/[\ud800-\udfff]/gu, '\ufffd');
+
+/**
+ * Zotero note HTML. Only what the note editor's schema knows is written (p, h1-h6, ul, ol, li, blockquote, pre, hr, a,
+ * img, strong, em, u, s, sub, sup, code, formulas as `math`, and spans carrying a colour or background colour), so that the
+ * editor keeps it when it saves the note (but see `richTextToHtml`).
  */
 export const renderHtml = (src: NoteSource, hash: string): string => {
   const title = escapeHtml(src.title);
   const out: string[] = [
     src.docUrl ? `<p><a href="${escapeHtml(src.docUrl)}">${title}</a></p>` : `<p>${title}</p>`,
+    ...listsOf(rowsOf(src.lines)),
   ];
-  // A <ul> must nest INSIDE the preceding <li>, never beside it: `ul` accepts only `li`, and the
-  // note editor's ProseMirror schema re-parents a stray bulletList into a synthesized empty
-  // listItem — which shows up as a blank bullet above every indented group and makes the saved
-  // HTML differ from what we pushed.
-  let open = 0; // number of open <ul>
-  let liOpen = false; // the innermost <ul> has an unclosed <li>
-  let liInline = false; // …and nothing (no nested <ul>) has been emitted since its opening line
-  // Close the open <li>: on the SAME line as its text when it holds no nested list (`<li>x</li>`),
-  // on its own line after the nested </ul> otherwise. Cosmetic only — the hash never sees HTML.
-  const closeLi = () => {
-    if (liInline) out[out.length - 1] += '</li>';
-    else out.push('</li>');
-    liOpen = false;
-    liInline = false;
-  };
-  const closeTo = (depth: number) => {
-    while (open > depth) {
-      if (liOpen) closeLi();
-      out.push('</ul>');
-      open -= 1;
-      liOpen = open > 0; // the <ul> just closed lived inside its parent's <li>
-      liInline = false;
-    }
-  };
-  for (const l of src.lines) {
-    if (l.kind === 'heading') {
-      closeTo(0);
-      const lv = l.headingLevel ?? 1;
-      out.push(`<h${lv}>${l.html || escapeHtml(l.text)}</h${lv}>`);
-      continue;
-    }
-    // Clamp: we can only descend one level per line, and only into an open <li>. This handles a
-    // depth jump greater than one and a first line at depth > 0.
-    let depth = l.depth;
-    if (depth + 1 > open) depth = liOpen ? open : Math.max(open - 1, 0);
-    closeTo(depth + 1);
-    while (open < depth + 1) {
-      out.push('<ul>');
-      open += 1;
-      liOpen = false;
-      liInline = false;
-    }
-    if (liOpen) closeLi();
-    const body = l.html || escapeHtml(l.text);
-    const prefix =
-      l.kind === 'todo-done'
-        ? '☑ '
-        : l.kind === 'todo-open'
-        ? '☐ '
-        : l.kind === 'portal'
-        ? '\u{1F50E} Query/portal: '
-        : '';
-    out.push(`<li>${prefix}${body}`);
-    liOpen = true;
-    liInline = true;
-  }
-  closeTo(0);
   if (src.referencedBy.length) {
     out.push('<h2>Referenced by</h2>', '<ul>');
     for (const r of src.referencedBy) {
@@ -1031,41 +1212,42 @@ export const renderHtml = (src: NoteSource, hash: string): string => {
   }
   // The marker goes LAST and is appended AFTER hashing, so it can never feed into its own hash.
   out.push(`<p>remzot:${hash}</p>`);
-  return out.join('\n');
+  return asKept(out.join('\n'));
+};
+
+/**
+ * Does the note that is `there` show what would be written `now`? The mark aside, and the links back to RemNote when
+ * there are none `now`: a device that can't tell the id of the knowledge base writes none, and is no reason to take them
+ * away. Zotero's web API gives a note back as Remzot sent it (live, 2026-09-01 and 2026-12-27); its editor writes it anew,
+ * so a note that it has saved can't be compared like this (`NoteMark.resaved`).
+ */
+export const sameLook = (there: string, now: string): boolean => {
+  const linked = !!noteSourcePage(now);
+  const bare = (html: string): string => {
+    // A line break between two parts of the note says nothing; one in a code block is its text.
+    const text = html.trim().replace(NOTE_MARKER_RE, '').replace(/(<pre[^>]*>[^]*?<\/pre>)|\n/g, (_, block) => block ?? '');
+    const note = text.normalize('NFC');
+    return linked ? note : note.replace(/<a href="https:\/\/www\.remnote\.com\/w\/[^"]*">([^]*?)<\/a>/g, '$1');
+  };
+  return bare(there) === bare(now);
 };
 
 export interface BuiltNote {
-  markdown: string;
+  /** The text that was hashed. */
+  text: string;
   html: string;
   hash: string;
   empty: boolean;
   tooLong: boolean;
-  /** Body lines, for the preview row ("N lines"). */
+  /** Bullets with a text of their own, for the preview row ("N lines"). */
   lineCount: number;
 }
 
-/**
- * Serialize -> hash -> render. The hash covers the markdown only, never the marker.
- *
- * `hashOverride` exists because detection and rendering run at different fidelity: the hash is
- * computed from the CHEAP pass (~2 host calls per doc) while the pushed HTML comes from the RICH
- * pass (headings/todos/sub-documents, ~3 calls per rem). Stamping the cheap hash into the rich
- * note keeps the two consistent across runs. Trade-off: a formatting-only edit that changes no
- * text (ticking a todo, promoting a bullet to a heading) is not detected by the bulk sync -- the
- * per-item Sync button pushes unconditionally and is the escape hatch for that.
- */
-export const buildNote = (src: NoteSource, hashOverride?: string): BuiltNote => {
-  const markdown = renderMarkdown(src);
-  // Hash the URL-free canonical rendering, never `markdown` itself.
-  const hash = hashOverride ?? hashNoteSource(renderMarkdown(src, true));
+/** Serialize -> hash -> render. The hash covers the text only, never the look or the marker. */
+export const buildNote = (src: NoteSource): BuiltNote => {
+  const text = hashedText(src);
+  const hash = hashNoteSource(text);
   const html = renderHtml(src, hash);
-  const lineCount = src.lines.filter((l) => !isBlankLine(l)).length;
-  return {
-    markdown,
-    hash,
-    html,
-    empty: lineCount === 0,
-    tooLong: html.length > ZOTERO_NOTE_MAX_CHARS,
-    lineCount,
-  };
+  const lineCount = src.lines.filter((l) => l.text && !l.unseen).length;
+  return { text, hash, html, empty: !src.lines.some(saysSomething), tooLong: html.length > ZOTERO_NOTE_MAX_CHARS, lineCount };
 };
