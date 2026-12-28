@@ -43,15 +43,25 @@ each item into a hub for its references, citations, and related papers.
   one made by Supercharged citation picker) is *adopted* in place — its references and children are kept.
 
 ### Write-back (Remnote → Zotero)
-**Tags.** Edit an item's **Status**, **Rating**, or **Tags** in Remnote and Remzot pushes them back to
-Zotero as that item's tags on the next sync, or at once with the page's own *Sync*. An **empty** Status is filled
-with *In Progress*, and that tag is added to the item's tags in Zotero: at once for a document it creates or adopts,
-else through a row in the preview.
+**Tags.** At every sync, Remzot compares the **Status**, **Rating** and **Tags** of every item with the item's tags
+in Zotero. Each item that differs gets a row under *Push to Zotero* that says which tags it adds and removes; applying it
+makes Zotero's tags the same as Remnote's. The page's own *Sync* does that at once, for its item. An **empty** Status is
+filled with *In Progress*, and that tag is added to the item's tags in Zotero: at once for a document it creates or
+adopts, else through a row in the preview.
 
 > [!WARNING]
-> **For tags, Remnote is the source of truth.** On push, Remzot **overwrites** the item's Zotero tags
-> with the set derived from Remnote (replace-exactly) — any tag that exists only on the Zotero side is
-> removed. Be careful.
+> **For tags, Remnote is the source of truth.** A tag that only Zotero has is offered for removal, ticked, even one
+> that came with the item. To keep it, add it to the item in Remnote: a row you only untick comes back at the next sync.
+> When 50 items or more would lose tags and get none from Remnote, every row that removes a tag or fills an empty Status
+> starts unticked, in case Remnote hasn't loaded them yet.
+
+> [!TIP]
+> Zotero gives the items you save the publisher's keywords as tags, so each new item would get such a row. To stop that,
+> untick *Automatically tag items with keywords and subject headings* in Zotero (Settings → General). The items that
+> Remzot itself adds come without them.
+
+If you use Remnote on several computers, let it finish syncing before you run Remzot: one that doesn't have your latest
+edits yet would offer the older tags. The next sync from a computer that has them puts that right.
 
 **Notes.** What you write in an item's document is copied to Zotero as **one child note** of that item, as close to 1:1
 as a Zotero note can be: the whole outline with its headings, numbers, to-dos, quotes, code, dividers and gaps,

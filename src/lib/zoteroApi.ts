@@ -895,8 +895,8 @@ export interface NoteUpdateSpec {
   note: string;
 }
 
-/** Per-input outcome, index-aligned with the specs passed in. */
-export interface NoteWriteResult {
+/** What became of one note or paper that was written with others, in the order they were given. */
+export interface WriteResult {
   ok: boolean;
   key?: string;
   version?: number;
@@ -911,9 +911,9 @@ export interface NoteWriteResult {
  * each of them flow-controlled by `zoteroFetch`. Results stay index-aligned so the caller can
  * still report per-item success in the UI.
  */
-export const createChildNotes = (plugin: RNPlugin, specs: NoteCreateSpec[], log?: SyncLog): Promise<NoteWriteResult[]> =>
+export const createChildNotes = (plugin: RNPlugin, specs: NoteCreateSpec[], log?: SyncLog): Promise<WriteResult[]> =>
   // NO `collections` — child items cannot be in collections, and sending it detaches them.
-  writeNotes(plugin, specs.map((c) => ({ itemType: 'note', parentItem: c.parentItem, note: c.note, tags: [] })), 'created', log);
+  writeItems(plugin, specs.map((c) => ({ itemType: 'note', parentItem: c.parentItem, note: c.note, tags: [] })), 'note', 'created', log);
 
 /**
  * Write MANY notes anew, 50 a request as well: one by one, the 650 that got their page's look in December 2026 would have
@@ -921,17 +921,32 @@ export const createChildNotes = (plugin: RNPlugin, specs: NoteCreateSpec[], log?
  * tried live, 2026-12-27): the note keeps its item, its tags and its dates. One that was edited in Zotero since `version`
  * is refused by itself, and the others go through.
  */
-export const updateChildNotes = (plugin: RNPlugin, specs: NoteUpdateSpec[], log?: SyncLog): Promise<NoteWriteResult[]> =>
-  writeNotes(plugin, specs.map(({ key, version, note }) => ({ key, version, note })), 'updated', log);
+export const updateChildNotes = (plugin: RNPlugin, specs: NoteUpdateSpec[], log?: SyncLog): Promise<WriteResult[]> =>
+  writeItems(plugin, specs.map(({ key, version, note }) => ({ key, version, note })), 'note', 'updated', log);
 
-/** POST notes to /items, 50 a request, and tell what became of each. */
-async function writeNotes(
+/** The tags a paper is to have in Zotero, whose version there must still be this one. */
+export interface TagUpdateSpec {
+  key: string;
+  version: number;
+  tags: string[];
+}
+
+/**
+ * `pushItemTags` for MANY papers, 50 a request like the notes: a tag that gets a new name in RemNote changes hundreds of
+ * papers at once. All else about them stays as it is (tried live, 2026-12-28).
+ */
+export const updateItemTags = (plugin: RNPlugin, specs: TagUpdateSpec[], log?: SyncLog): Promise<WriteResult[]> =>
+  writeItems(plugin, specs.map(({ key, version, tags }) => ({ key, version, tags: tags.map((tag) => ({ tag })) })), 'tag', 'updated', log);
+
+/** POST objects to /items, 50 a request, and tell what became of each. `what` names them in the log. */
+async function writeItems(
   plugin: RNPlugin,
   objects: Record<string, unknown>[],
+  what: 'note' | 'tag',
   done: 'created' | 'updated',
   log?: SyncLog
-): Promise<NoteWriteResult[]> {
-  const out: NoteWriteResult[] = objects.map(() => ({ ok: false, error: 'not attempted' }));
+): Promise<WriteResult[]> {
+  const out: WriteResult[] = objects.map(() => ({ ok: false, error: 'not attempted' }));
   if (!objects.length) return out;
   const { userId, headers } = await readZoteroCreds(plugin, log);
   const url = `${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}/items`;
@@ -952,14 +967,14 @@ async function writeNotes(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       for (let j = 0; j < chunk.length; j += 1) out[start + j] = { ok: false, error: msg };
-      log?.log('apply', `  note batch ${start}-${start + chunk.length - 1} failed: ${msg}`);
+      log?.log('apply', `  ${what} batch ${start}-${start + chunk.length - 1} failed: ${msg}`);
       continue;
     }
     if (!res.ok) {
       const why = (await res.text().catch(() => '')).trim().slice(0, 200) || res.statusText;
       const msg = `HTTP ${res.status} ${why}`;
       for (let j = 0; j < chunk.length; j += 1) out[start + j] = { ok: false, error: msg };
-      log?.log('apply', `  note batch ${start}-${start + chunk.length - 1} failed: ${msg}`);
+      log?.log('apply', `  ${what} batch ${start}-${start + chunk.length - 1} failed: ${msg}`);
       continue;
     }
     let body: {
@@ -970,10 +985,10 @@ async function writeNotes(
     try {
       body = (await res.json()) ?? {};
     } catch (err) {
-      // Zotero took the batch, but its answer can't be read: the notes are probably written. The next Get finds them.
-      const msg = `Zotero's answer could not be read (${err instanceof Error ? err.message : String(err)}); the note may be there all the same`;
+      // Zotero took the batch, but its answer can't be read: it is probably written. The next Get finds it.
+      const msg = `Zotero's answer could not be read (${err instanceof Error ? err.message : String(err)}); it may be written all the same`;
       for (let j = 0; j < chunk.length; j += 1) out[start + j] = { ok: false, error: msg };
-      log?.log('apply', `  note batch ${start}-${start + chunk.length - 1}: ${msg}.`);
+      log?.log('apply', `  ${what} batch ${start}-${start + chunk.length - 1}: ${msg}.`);
       continue;
     }
     for (let j = 0; j < chunk.length; j += 1) {
@@ -1002,7 +1017,7 @@ async function writeNotes(
     }
     log?.log(
       'apply',
-      `  note batch ${start}-${start + chunk.length - 1}: ${
+      `  ${what} batch ${start}-${start + chunk.length - 1}: ${
         chunk.filter((_, j) => out[start + j].ok).length
       }/${chunk.length} ${done}.`
     );
@@ -1085,7 +1100,8 @@ export class CitoidNotFound extends Error {
 /**
  * Resolve a DOI to a ready-to-write Zotero item via Wikipedia's Citoid service
  * (`GET …/api/rest_v1/data/citation/zotero/<DOI>`). Returns the FIRST item with the fields that
- * don't belong in a create payload stripped. No auth. The DOI is percent-encoded (raw "/" 404s
+ * don't belong in a create payload stripped, and without the publisher's keywords: RemNote is the master of
+ * the tags, so the next sync would only offer to take them out again. No auth. The DOI is percent-encoded (raw "/" 404s
  * here, unlike the Zotero/citation-graph path APIs). Throws `CitoidNotFound` on 404 / empty.
  */
 export async function fetchCitoidItem(doi: string, log?: SyncLog): Promise<CitoidItem> {
@@ -1109,7 +1125,7 @@ export async function fetchCitoidItem(doi: string, log?: SyncLog): Promise<Citoi
     delete (item as Record<string, unknown>)[f];
   }
   (item as Record<string, unknown>).DOI = clean; // normalize to the bare DOI
-  if (!item.tags) item.tags = [];
+  item.tags = [];
   return item;
 }
 

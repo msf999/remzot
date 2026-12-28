@@ -1191,12 +1191,12 @@ const listsOf = (rows: Row[]): string[] => {
 };
 
 /**
- * A note as Zotero's server keeps it. It gives back all else as it was sent, but turns a control character, such as PDFs
- * leave in highlights, into a space; and for half an emoji it refuses the whole request, with the 49 other notes in it
- * (live, 2026-12-27).
+ * A text as Zotero's server keeps it, of a note or a tag. It gives back all else as it was sent, but turns a control
+ * character, such as PDFs leave in highlights, into a space; and for half an emoji it refuses the whole request, with
+ * the 49 other notes or papers in it (live, 2026-12-27 and 28).
  */
-const asKept = (html: string): string =>
-  html.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').replace(/[\ud800-\udfff]/gu, '\ufffd');
+export const asKept = (text: string): string =>
+  text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').replace(/[\ud800-\udfff]/gu, '\ufffd');
 
 /**
  * Zotero note HTML. Only what the note editor's schema knows is written (p, h1-h6, ul, ol, li, blockquote, pre, hr, a,

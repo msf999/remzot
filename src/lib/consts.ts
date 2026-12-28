@@ -126,21 +126,11 @@ export const OLD_DOC_NAMES: Readonly<Record<string, string | undefined>> = { [HI
 
 /** Synced-storage keys for cross-device plugin state. */
 export const STORAGE = {
-  /** Epoch-ms timestamp of the last successful Apply (gates local-edit → Zotero push). */
+  /**
+   * Epoch-ms timestamp of the last Apply, or of the first preview that found pages here: whether this library was synced
+   * before (review F6). (0.6.5 to 0.8.0 also kept `pushRecheck` and `lastRead`, for the dates that edits were judged by.)
+   */
   lastSync: 'lastSyncAt',
-  /**
-   * `{ [remId]: epoch-ms }` — papers whose tag push was held back, or not sent at Apply, with the baseline
-   * they were judged against. An Apply moves `lastSync`; these keep their older baseline, so an edit that
-   * couldn't be pushed is still seen next run (R-065 review, 2026-12-05). Rewritten at the end of each Apply.
-   */
-  pushRecheck: 'pushRecheck',
-  /**
-   * `{ from, to, own }` — when the last sync began to read the pages, and its `lastSync`. An edit of Status, Rating or
-   * Tags made in between came too late for it, and is the next one's (FX-04). `own`: `{ [remId]: epoch-ms }`, the pages
-   * of which that sync wrote such a row itself, with its end; their rows count from then on. Versions before 0.7.1 don't
-   * know this value.
-   */
-  lastRead: 'lastRead',
   /** The Zotero User ID of the library the pages here belong to: noted by an Apply (review F3, FX-10). */
   library: 'libraryUserId',
   /** The OpenAlex work id of each DOI in the library (semantic.ts `fetchLibraryWids`) — on this device only. */

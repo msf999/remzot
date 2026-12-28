@@ -232,13 +232,14 @@ export const ZoteroSync = () => {
           rows: plan.toPushTags.map((e) => ({
             id: e.id,
             name: e.name || '(untitled)',
-            // The set sent (replace-exactly), what it takes out of Zotero, and whether only a Status, Rating or
-            // Tags edit staged it (R-065; review of v0.6.4, finding 7).
-            detail:
-              (e.tags.length ? e.tags.join(', ') : 'no tags') +
-              (e.removes.length ? ` · removes ${e.removes.join(', ')}` : '') +
-              (e.byPropertyEdit ? ' · a property edit' : '') +
-              (e.unread ? ` · leaves out ${e.unread} tag${e.unread === 1 ? '' : 's'} RemNote can't read just now` : ''),
+            // What changes in Zotero: its tags become the paper's Status, Rating and Tags here (R-024).
+            detail: [
+              e.adds.length && `adds ${e.adds.join(', ')}`,
+              e.removes.length && `removes ${e.removes.join(', ')}`,
+              e.unread && `leaves out ${e.unread} tag${e.unread === 1 ? '' : 's'} RemNote can't read just now`,
+            ]
+              .filter(Boolean)
+              .join(' · '),
           })),
         },
         {
@@ -357,12 +358,16 @@ export const ZoteroSync = () => {
       const allIds = [
         ...newPlan.toRenameDocs.map((r) => r.id),
         ...newPlan.toFoldDuplicates.map((d) => d.id),
-        ...newPlan.toUpdate.flatMap((e) => e.changes.map((c) => `${e.id}:${c.field}`)),
+        // (A Status may only look empty when very many papers seem to have lost their tags.)
+        ...newPlan.toUpdate.flatMap((e) =>
+          e.changes.filter((c) => c.field !== 'status' || !newPlan.tagLossSuspect).map((c) => `${e.id}:${c.field}`)
+        ),
         // Unticked when they may follow from the wrong library, or from pages RemNote didn't give (review F3, F6).
         ...(newPlan.suspect ? [] : [...newPlan.toCreate, ...newPlan.toMatch]).map((e) => e.id),
         ...newPlan.toDelete.filter((e) => !newPlan.suspect || e.reason === 'duplicate-key').map((e) => e.id),
-        // So are a suspicious run's tag pushes: many papers' properties didn't come back (R-064 review).
-        ...(newPlan.tagPushesSuspect ? [] : newPlan.toPushTags.map((e) => e.id)),
+        // So are a suspicious run's tag pushes: many papers' properties didn't come back (R-064 review), or very many
+        // would lose tags and get none, and then each that takes a tag away.
+        ...(newPlan.tagPushesSuspect ? [] : newPlan.toPushTags.filter((e) => !newPlan.tagLossSuspect || !e.removes.length)).map((e) => e.id),
         // A suspicious run's note pushes start unticked (R-034): applying them could overwrite
         // hundreds of Zotero notes with versions missing lines. New ones also do while Zotero keeps back a note that
         // may be one of them (FX-07), and so does each that would replace a note the user may have edited in Zotero (R-083).
@@ -371,16 +376,9 @@ export const ZoteroSync = () => {
       setSelected(new Set(allIds));
       setPlan(newPlan);
 
-      // First-ever run: seed the local-edit baseline so Remnote edits to Status/Rating/Tags made
-      // *after* now become push-detectable. Without this, a fully-synced library (nothing to
-      // Apply → handleApply early-returns and the Apply button is disabled) could never stamp
-      // lastSyncAt, leaving the Remnote → Zotero push direction permanently unreachable.
-      if (ctx.lastSyncAt === 0) {
-        const from = ctx.readFrom ?? Date.now(); // when this preview began to read: what was edited since may be missing in it
-        await plugin.storage.setSynced(STORAGE.lastSync, from);
-        ctx.lastSyncAt = ctx.lastReadAt = from;
-        log.log('run', 'Seeded last-sync baseline (first run) — edits after now are push-detectable.');
-      }
+      // Papers have their pages here, so this library was synced before, also if nothing was ever applied. Later runs go
+      // by that when RemNote doesn't give Items (review F6).
+      if (!ctx.lastSyncAt && ctx.keptPages) await plugin.storage.setSynced(STORAGE.lastSync, Date.now()).catch(() => undefined);
 
       const parts = [
         `Found ${items.length} items in Zotero — ${newPlan.alreadyPresent.length} already on Remnote, ${newPlan.toCreate.length} to create, ${newPlan.toUpdate.length} to update, ${newPlan.toMatch.length} to match, ${newPlan.toPushTags.length} to push to Zotero, ${newPlan.toPushNotes.length} note(s) to push, ${newPlan.toTrashNotes.length} note(s) to trash, ${newPlan.toFoldDuplicates.length} duplicate lookup rem(s) to fold, ${newPlan.toDelete.length} to delete.`,
@@ -474,23 +472,19 @@ export const ZoteroSync = () => {
           `Tag pushes look unreliable this run: the Status, Rating and Tags of many papers didn't come back from RemNote, so the ${newPlan.toPushTags.length} tag push(es) are left unticked. Wait a minute and click Get from Zotero again.`
         );
       }
-      if (newPlan.tagPushesRemoving) {
+      if (newPlan.tagLossSuspect) {
         parts.push(
-          `${newPlan.tagPushesRemoving} of the tag push(es) remove tags Zotero has that RemNote doesn't show — each row names them; untick any you want kept.`
+          `${newPlan.tagLossSuspect} papers would lose tags in Zotero and get none from RemNote, which may not have loaded them yet. So the ${newPlan.tagPushesRemoving} tag push(es) that take a tag away are left unticked, and so is each empty Status that would be filled. Wait a minute and click Get from Zotero again; tick them if you expected this many.`
         );
-      }
-      if (newPlan.tagPushesFromPropertyEdits) {
+      } else if (newPlan.tagPushesRemoving) {
         parts.push(
-          `${newPlan.tagPushesFromPropertyEdits} of the ${newPlan.toPushTags.length} tag push(es) are for papers whose Status, Rating or Tags changed since the last sync while the paper itself didn't (an edit made elsewhere, e.g. by another plugin) — each replaces the item's Zotero tags; untick any you don't want.`
+          `${newPlan.tagPushesRemoving} of the tag push(es) take tags out of Zotero that the paper doesn't have in RemNote; each row names them. To keep such a tag, add it to the paper in RemNote: a row you only untick comes back at the next sync.`
         );
       }
       if (newPlan.tagPushesHeldBack) {
         parts.push(
-          `${newPlan.tagPushesHeldBack} tag push(es) held back — their Status, Rating or Tags couldn't be read (RemNote still loading, a property with two rows, or a link to a missing rem); the Log lists them.`
+          `The tags of ${newPlan.tagPushesHeldBack} paper(s) weren't compared — their Status, Rating or Tags couldn't be read (RemNote still loading, a property with two rows, or a link to a missing rem); the Log lists them.`
         );
-      }
-      if (newPlan.tagsUnread) {
-        parts.push(`${newPlan.tagsUnread} paper(s) have a tag RemNote couldn't read just now; they are compared again next time.`);
       }
       // ALL NINE categories, or the line contradicts itself: gated on only five of them, a preview
       // whose sole staged work was note pushes or duplicate folds still claimed everything was in sync.
@@ -506,7 +500,6 @@ export const ZoteroSync = () => {
         newPlan.toDelete.length === 0 &&
         // …and nothing held back, left alone or suppressed: that wasn't compared (review of v0.6.4; F36).
         !newPlan.tagPushesHeldBack &&
-        !newPlan.tagsUnread &&
         !newPlan.notesHeldBack &&
         !newPlan.looksUntold &&
         !newPlan.notesTooLong &&
@@ -517,7 +510,12 @@ export const ZoteroSync = () => {
         !newPlan.emptyLibrarySkippedDeletes &&
         !newPlan.partialFetchSkippedDeletes
       ) {
-        parts.push('Everything is already in sync.');
+        // (A tag whose bullet is gone reads as nothing at every sync, so it is only spoken of here.)
+        parts.push(
+          newPlan.tagsUnread
+            ? `Everything is already in sync, but for a tag that RemNote can't read on ${newPlan.tagsUnread} paper(s); the Log names them.`
+            : 'Everything is already in sync.'
+        );
       }
       setStatus(parts.join(' '));
     } catch (err) {
@@ -579,7 +577,7 @@ export const ZoteroSync = () => {
       `Apply changes clicked — ${toCreate.length} create(s), ${toUpdate.length} update(s), ${toMatch.length} adoption(s), ${toRenameDocs.length} rename(s), ${toFoldDuplicates.length} fold(s), ${toPushTags.length} push(es), ${toPushNotes.length} note push(es), ${toTrashNotes.length} note(s) to trash, ${toDelete.length} delete(s).`
     );
     try {
-      const { renamed, folded, created, updated, matched, pushed, notesPushed, notesTrashed, deleted, notSaved } = await applySyncPlan(
+      const { renamed, folded, created, updated, matched, pushed, notesPushed, notesTrashed, deleted } = await applySyncPlan(
         plugin,
         { toRenameDocs, toFoldDuplicates, toCreate, toUpdate, toMatch, toPushTags, toPushNotes, toTrashNotes, toDelete },
         ctx,
@@ -597,8 +595,7 @@ export const ZoteroSync = () => {
       const failCount = total - okCount;
       setStatus(
         `Done. ${renamed ? `Renamed ${renamed}, folded` : 'Folded'} ${folded}, created ${created}, updated ${updated}, matched ${matched}, pushed ${pushed}, ` +
-          `${notesPushed} note(s) pushed, ${notesTrashed} note(s) trashed, deleted ${deleted}.` +
-          (notSaved ? ` The time of this sync could not be saved (${notSaved}), so the next one looks at these papers' tags again.` : '')
+          `${notesPushed} note(s) pushed, ${notesTrashed} note(s) trashed, deleted ${deleted}.`
       );
       await plugin.app.toast(
         `Zotero sync applied — ${created} created, ${updated} updated, ${matched} matched, ` +
