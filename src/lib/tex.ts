@@ -87,7 +87,8 @@ export const chemToTex = (s: string): string => {
   };
   /** A charge stands beside the number before it (SO₄²⁻); any other script above it. An x is a neutral site's × (Kröger and Vink). */
   const above = (what: string): void => {
-    out += `${(atom || sub) && !(sub && /[+-]/.test(what)) ? '' : '{}'}^{${what === 'x' ? '\\times ' : script(what)}}`;
+    // Right behind another one it needs something of its own to hang on: KaTeX refuses Zn^{2+}^{+}, from \ce{Zn^{2+}+2e-}.
+    out += `${(atom || sub) && !sup && !(sub && /[+-]/.test(what)) ? '' : '{}'}^{${what === 'x' ? '\\times ' : script(what)}}`;
     sup = true;
     roman = /^[IVX]+$/.test(what);
   };
@@ -155,13 +156,14 @@ export const chemToTex = (s: string): string => {
     } else if (s[i] === '{' && closing(s, i) > 0) {
       // mhchem reads nothing into what stands between braces: {Zn3N2} has no low numbers.
       const inner = taken(/^/);
-      out += !inner || /[\\$]/.test(inner) ? `{${inner.replace(/\$/g, '')}}` : `{\\mathrm{${inner}}}`;
+      if (!inner || /[\\$]/.test(inner)) out += `{${inner.replace(/\$/g, '')}}`;
+      else out += /[_^]/.test(inner) ? `{\\mathrm{${inner.replace(/\s+/g, '\\ ')}}}` : `{\\text{${inner}}}`; // {Gluconic Acid}, {Zn-rich}
       atom = !!inner;
       small = false;
     } else if (atom && (m = next(CHARGE) ?? (small ? null : next(/^\++/)))) {
       above(m[0]);
       atom = false; // Fe3+2O4
-    } else if (atom && (m = next(/^'+/))) out += m[0];
+    } else if (atom && (m = next(/^'+/))) out += `${sup ? '{}' : ''}${m[0]}`;
     else if ((m = next(/^[-–=#]/))) {
       out += m[0] === '#' ? '{\\equiv}' : `{${m[0].replace('–', '-')}}`;
       atom = false;
@@ -184,13 +186,18 @@ export const chemToTex = (s: string): string => {
   return out;
 };
 
+/** Can't this stand in a group of its own? A column or a line of a table ends in it, or it has only one half of `\left…\right`. */
+const reachesOut = (tex: string): boolean =>
+  /(?:^|[^\\])&|\\\\/.test(tex) || tex.split(/\\left(?![A-Za-z])/).length !== tex.split(/\\right(?![A-Za-z])/).length;
+
 /** The clozes of a formula (`{{c1::…}}`) between the braces they have in the text. Each is one piece, since it may be an index or a numerator. */
 const clozes = (tex: string): string => {
   const m = /\{\{c\d+::/.exec(tex);
   const end = m ? closing(tex, m.index) : -1;
   if (!m || end < 0 || tex[end - 1] !== '}') return tex;
   const inner = clozes(tex.slice(m.index + m[0].length, end - 1));
-  return `${tex.slice(0, m.index)}{\\{\\{${inner}\\}\\}}${clozes(tex.slice(end + 1))}`;
+  const drawn = `\\{\\{${inner}\\}\\}`;
+  return `${tex.slice(0, m.index)}${reachesOut(inner) ? drawn : `{${drawn}}`}${clozes(tex.slice(end + 1))}`;
 };
 
 /** Each `\ce{…}` of a formula as plain LaTeX. */

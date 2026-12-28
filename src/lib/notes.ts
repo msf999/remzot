@@ -46,17 +46,24 @@ export const noteSourcePage = (noteHtml: string): string =>
     noteHtml || ''
   )?.[1] ?? '';
 
-/** The pages that lines outside every list and quote begin with a link to: one is the title's, unless the user took that out. */
-const titlesIn = (html: string): string[] => {
-  let depth = 0;
-  return [...html.matchAll(/<(\/?)(?:ul|ol|blockquote|table)\b[^>]*>|<(p|h\d)\b[^]*?<\/\2>/gi)].flatMap(([line, end]) => {
-    if (end !== undefined) depth += end ? -1 : 1;
-    return (end === undefined && !depth && noteSourcePage(line)) || [];
-  });
-};
-
 /** The mark, wherever it stands in a note. */
 export const MARK_RE = /\bremzot:([0-9a-f]{8,32})\b/gi;
+
+/**
+ * The pages that lines outside every list and quote begin with a link to: one is the title's, unless the user took that out.
+ * When the mark itself stands in a list or a quote, another note was put in there whole, so its title counts as well.
+ */
+const titlesIn = (html: string): string[] => {
+  let depth = 0;
+  let marked = 0;
+  const lines: { page: string; depth: number }[] = [];
+  for (const [line, end] of html.matchAll(/<(\/?)(?:ul|ol|blockquote|table)\b[^>]*>|<(p|h\d)\b[^]*?<\/\2>/gi)) {
+    if (end !== undefined) depth += end ? -1 : 1;
+    else lines.push({ page: noteSourcePage(line), depth });
+    if (line.search(MARK_RE) >= 0) marked = depth;
+  }
+  return lines.flatMap((l) => (l.page && (!l.depth || l.depth === marked) ? [l.page] : []));
+};
 
 /** What says that Remzot wrote a note. */
 export interface NoteMark {
