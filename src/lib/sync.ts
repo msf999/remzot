@@ -58,6 +58,7 @@ import {
   deletedRefText,
   hashNoteSource,
   isBlankLine,
+  isPortal,
   isPropertyRem,
   isSearchPortal,
   MARK_RE,
@@ -360,6 +361,8 @@ export interface SyncPlan {
   /** Keyless docs whose name matches a Zotero citekey — adopted instead of deleted/recreated. */
   toMatch: MatchEntry[];
   toDelete: DeleteEntry[];
+  /** Authors, journals, dates … that no paper names and nothing links to any more. Opt-in rows, ids `un:<remId>`. */
+  toDropUnused: UnusedEntry[];
   /** Papers whose Status, Rating and Tags here aren't their tags in Zotero, which become these. */
   toPushTags: PushEntry[];
   /** Items whose Remnote notes differ from the note stored in Zotero. */
@@ -1981,6 +1984,27 @@ export interface LookupDuplicate {
   referenceCount: number;
 }
 
+/** A bullet of a lookup document, and those under it that Remzot knows (months and days, subcollections). */
+interface LookupEntry {
+  docName: string;
+  /** ["Laaksonen, K."], ["2019", "03"], ["General", "Defects"] */
+  path: string[];
+  rem: PluginRem;
+  under: LookupEntry[];
+}
+
+/** An author, journal, date … that nothing uses any more: offered for deletion, unticked (mo, 2026-12-29; R-087). */
+export interface UnusedEntry {
+  /** Stable id, `un:<remId>`. */
+  id: string;
+  docName: string;
+  /** As it reads: "Laaksonen, K", "2019-03", "General/Defects". */
+  name: string;
+  /** How many go with it: a month's days, a collection's subcollections, all unused as well. */
+  under: number;
+  entry: LookupEntry;
+}
+
 /** What a date document holds, level by level: years, a year's months, a month's days. The rest is the user's. */
 const DATE_PART = [/^\d{4}$/, /^\d{2}$/, /^\d{2}$/];
 
@@ -2055,14 +2079,16 @@ async function docRenames(plugin: RNPlugin, docs: Map<string, PluginRem[]>): Pro
  *   2. each lookup doc's entries, recursively for the nested Collections and date trees.
  * Same-name children that only become siblings AFTER a parent fold surface on the next preview.
  * Left out: what the user put there — in a date tree, anything that isn't a date part — a copy that holds more
- * than its name (`holdsMore`), and a rem whose name can't be read whole.
+ * than its name (`holdsMore`), and a rem whose name can't be read whole. All the entries gone through are handed
+ * over too, for `findUnused`.
  */
 async function findLookupDuplicates(
   plugin: RNPlugin,
   docs: Map<string, PluginRem[]>,
   log?: SyncLog
-): Promise<{ toFold: LookupDuplicate[]; left: number }> {
+): Promise<{ toFold: LookupDuplicate[]; left: number; entries: LookupEntry[] }> {
   const out: LookupDuplicate[] = [];
+  const entries: LookupEntry[] = [];
   let left = 0;
 
   const groupByName = async (parent: PluginRem, only?: RegExp): Promise<Map<string, PluginRem[]>> => {
@@ -2106,15 +2132,18 @@ async function findLookupDuplicates(
   };
 
   // `levels`: how deep a document's entries go (Infinity for Collections); `dates`: only date parts are entries.
-  const scanUnder = async (parent: PluginRem, label: string, levels: number, dates: boolean, depth = 0): Promise<void> => {
-    const groups = await groupByName(parent, dates ? DATE_PART[depth] : undefined);
-    await collect(groups, label);
-    if (depth + 1 >= levels) return;
-    for (const [childName, rems] of groups) {
+  const scanUnder = async (parent: PluginRem, docName: string, path: string[], levels: number, dates: boolean): Promise<LookupEntry[]> => {
+    const groups = await groupByName(parent, dates ? DATE_PART[path.length] : undefined);
+    await collect(groups, [docName, ...path].join('/'));
+    const found: LookupEntry[] = [];
+    for (const [name, rems] of groups) {
       // Descend into every copy: a nested duplicate under a to-be-folded parent is still a
       // duplicate, and folds are keyed by rem id, so apply order does not matter.
-      for (const child of rems) await scanUnder(child, `${label}/${childName}`, levels, dates, depth + 1);
+      const here = [...path, name];
+      for (const rem of rems)
+        found.push({ docName, path: here, rem, under: here.length < levels ? await scanUnder(rem, docName, here, levels, dates) : [] });
     }
+    return found;
   };
 
   // Top-level docs first (a duplicated "Collections"/"Items" doc hides half the tree), then the entries of the
@@ -2123,12 +2152,113 @@ async function findLookupDuplicates(
   for (const [docName, [doc]] of docs) {
     if (docName === HIERARCHY.items) continue;
     const dates = docName === HIERARCHY.dates || docName === HIERARCHY.datesAdded;
-    await scanUnder(doc, docName, dates ? DATE_PART.length : docName === HIERARCHY.collections ? Infinity : 1, dates);
+    entries.push(...(await scanUnder(doc, docName, [], dates ? DATE_PART.length : docName === HIERARCHY.collections ? Infinity : 1, dates)));
   }
 
   if (out.length)
     log?.log('plan', `Found ${out.length} duplicate lookup rem(s) that can be folded into the oldest copy.`);
-  return { toFold: out, left };
+  return { toFold: out, left, entries };
+}
+
+const withThoseUnder = (list: LookupEntry[]): LookupEntry[] => list.flatMap((e) => [e, ...withThoseUnder(e.under)]);
+
+/** What the papers in Zotero name, for each lookup document: a sync needs those bullets, or would make them again. */
+function namedInZotero(ctx: SyncContext, items: ZoteroItem[]): Map<string, Set<string>> {
+  const named = new Map<string, Set<string>>();
+  const add = (docName: string, path: string[]): void => {
+    if (!named.has(docName)) named.set(docName, new Set());
+    // (The year as well as the day: the day's bullet may not be there yet.)
+    path.forEach((_, i) => named.get(docName)!.add(path.slice(0, i + 1).join('\n')));
+  };
+  for (const item of items) {
+    const meta = extractMetadata(item, ctx.meta);
+    add(HIERARCHY.types, [meta.typeLabel]);
+    for (const author of meta.authors) add(HIERARCHY.authors, [author.name]);
+    add(HIERARCHY.publications, [meta.publication]);
+    add(HIERARCHY.dates, meta.dateParts);
+    add(HIERARCHY.datesAdded, dayParts(meta.dateAdded));
+  }
+  // Every collection Zotero has, with papers or without: `ensureCollectionsTree` keeps a bullet for each.
+  for (const { key } of ctx.collections) add(HIERARCHY.collections, collectionAncestryKeys(ctx, key).map((k) => ctx.collectionNameByKey.get(k) ?? ''));
+  return named;
+}
+
+/**
+ * What holds on to a bullet: those that link to it, from a text, a `\cite`, a card's back or a property, those that have it
+ * as a tag, and the portals that show it. RemNote tells the three apart, and says nothing of the bullets under it (live,
+ * 2026-12-29). Searches don't count, nor do the portals in which a search shows its hits: a document's hidden References
+ * section is one.
+ */
+async function holders(plugin: RNPlugin, rem: PluginRem): Promise<PluginRem[]> {
+  const lists = await Promise.all([rem.remsReferencingThis(), rem.taggedRem(), rem.portalsAndDocumentsIn()]);
+  if (!lists.every(Array.isArray)) throw new Error('it answered no list');
+  const [links, tagged, shownIn] = lists;
+  const out: PluginRem[] = [];
+  for (const other of [...links, ...tagged, ...shownIn.filter(isPortal)]) {
+    const above = isPortal(other) && other.parent ? await findRem(plugin, other.parent) : undefined;
+    if (!(await isSearchPortal(other)) && !(above && (await isSearchPortal(above)))) out.push(other);
+  }
+  return out;
+}
+
+/**
+ * Whether a lookup bullet has to stay: something holds on to it, or the user has put something on it or under it: a back, a tag,
+ * a bullet, or a property's row, as another plugin does for what the user marks with it. `known` are the bullets under it that go
+ * along. When RemNote doesn't say, it stays.
+ */
+async function hasToStay(plugin: RNPlugin, rem: PluginRem, known: ReadonlySet<string>): Promise<boolean> {
+  try {
+    const [held, tags, under] = await Promise.all([holders(plugin, rem), rem.getTagRems(), stillUnder(plugin, rem, isSearchPortal)]);
+    return !!rem.backText?.length || held.length > 0 || tags.length > 0 || under.some((id) => !known.has(id));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * The authors, journals, types, dates and collections that are left over: a name corrected in Zotero, a paper deleted, a
+ * collection renamed (mo, 2026-12-29; R-087). Offered only when no paper in Zotero has that name (or a sync would make it again)
+ * and nothing in RemNote holds on to it (`hasToStay`). A month whose days are all left over is one entry, as is a
+ * collection. Statuses are the user's own list, which the property's menu offers, so none of those. Those in a fold of this run wait
+ * for the next one.
+ */
+async function findUnused(
+  plugin: RNPlugin,
+  ctx: SyncContext,
+  entries: LookupEntry[],
+  items: ZoteroItem[],
+  folding: ReadonlySet<string>
+): Promise<UnusedEntry[]> {
+  const named = namedInZotero(ctx, items);
+  const ask = withThoseUnder(entries).filter(
+    (e) => e.docName !== HIERARCHY.statuses && !folding.has(e.rem._id) && !named.get(e.docName)?.has(e.path.join('\n'))
+  );
+  const free = new Set<LookupEntry>();
+  for (let i = 0; i < ask.length; i += 50)
+    await Promise.all(
+      ask.slice(i, i + 50).map(async (e) => {
+        if (!(await hasToStay(plugin, e.rem, new Set(e.under.map((u) => u.rem._id))))) free.add(e);
+      })
+    );
+  // (So a year or a collection stays while one thing under it does, whether it is linked to itself or not.)
+  const allFree = (e: LookupEntry): boolean => free.has(e) && e.under.every(allFree);
+  const out: UnusedEntry[] = [];
+  const walk = (list: LookupEntry[]): void => {
+    for (const entry of list) {
+      if (folding.has(entry.rem._id)) continue;
+      if (!allFree(entry)) walk(entry.under);
+      else
+        out.push({
+          id: `un:${entry.rem._id}`,
+          docName: entry.docName,
+          name: entry.path.join(entry.docName === HIERARCHY.collections ? '/' : '-'),
+          under: withThoseUnder(entry.under).length,
+          entry,
+        });
+    }
+  };
+  walk(entries);
+  return out;
 }
 
 /**
@@ -2202,8 +2332,8 @@ export async function foldLookupDuplicate(
   log?.log('apply', `  folded duplicate "${dup.name}" under ${dup.docName} into the oldest copy.`);
 }
 
-/** The ids of what a rem still holds, RemNote's own machinery aside: its children as listed, those its subtree shows, and those it names itself. */
-async function stillUnder(plugin: RNPlugin, rem: PluginRem): Promise<string[]> {
+/** The ids of what a rem still holds, RemNote's own machinery aside (`but`): its children as listed, those its subtree shows, and those it names itself. */
+async function stillUnder(plugin: RNPlugin, rem: PluginRem, but: (r: PluginRem) => Promise<boolean> = isStructuralRem): Promise<string[]> {
   const found = new Map((await rem.getChildrenRem()).map((r) => [r._id, r]));
   const under = await rem.getDescendants();
   const ids = new Set(under.map((r) => r._id));
@@ -2214,7 +2344,7 @@ async function stillUnder(plugin: RNPlugin, rem: PluginRem): Promise<string[]> {
     if (r?.parent === rem._id) found.set(id, r);
   }
   const left: string[] = [];
-  for (const r of found.values()) if (!(await isStructuralRem(r))) left.push(r._id);
+  for (const r of found.values()) if (!(await but(r))) left.push(r._id);
   return left;
 }
 
@@ -2656,10 +2786,9 @@ async function documentOf(plugin: RNPlugin, rem: PluginRem): Promise<string> {
 }
 
 /**
- * What stands against deleting a page, in words: the bullets elsewhere that link to it or to something in it, from a text, a
- * `\cite`, a card's back or a property (mo, 2026-12-29; R-074). RemNote would show each as a link to a deleted bullet. Undefined when
- * there is none. A search that names the page doesn't count, nor do a tag and a portal, which RemNote tells apart from links
- * (live, 2026-12-29); none of mo's pages has either.
+ * What stands against deleting a page, in words: the bullets elsewhere that link to it or to something in it, and the portals
+ * that show it (`holders`; mo, 2026-12-29; R-074). RemNote would show such a link as one to a deleted bullet, and an empty portal.
+ * Undefined when there is none.
  */
 async function linkedWhy(plugin: RNPlugin, page: PluginRem): Promise<string | undefined> {
   try {
@@ -2667,18 +2796,22 @@ async function linkedWhy(plugin: RNPlugin, page: PluginRem): Promise<string | un
     const inside = new Set(own.map((r) => r._id));
     const from = new Map<string, PluginRem>();
     for (let i = 0; i < own.length; i += 100) {
-      const lists = await Promise.all(own.slice(i, i + 100).map((r) => r.remsReferencingThis()));
-      if (!lists.every(Array.isArray)) throw new Error('it answered no list');
-      for (const r of lists.flat()) if (!inside.has(r._id) && !(await isSearchPortal(r))) from.set(r._id, r);
+      const lists = await Promise.all(own.slice(i, i + 100).map((r) => holders(plugin, r)));
+      for (const r of lists.flat()) if (!inside.has(r._id)) from.set(r._id, r);
     }
     if (!from.size) return undefined;
     const docs = new Set<string>();
     for (const r of [...from.values()].slice(0, 20)) docs.add(await documentOf(plugin, r));
     const [first, second] = docs;
     const where = docs.size > 2 || from.size > 20 ? `${[first, second].filter(Boolean).join(', ')} and more` : [...docs].join(' and ');
-    return from.size === 1
-      ? `1 bullet elsewhere links to it (in ${where}), and deleting it would break that link`
-      : `${from.size} bullets elsewhere link to it (in ${where}), and deleting it would break those links`;
+    const portals = [...from.values()].filter(isPortal).length;
+    const links = from.size - portals;
+    const what = [
+      links && `${links} bullet${links === 1 ? '' : 's'} elsewhere link${links === 1 ? 's' : ''} to it`,
+      portals && `${portals} portal${portals === 1 ? '' : 's'} elsewhere show${portals === 1 ? 's' : ''} it`,
+    ].filter(Boolean);
+    const loss = links ? (links === 1 ? 'break that link' : 'break those links') : `empty ${portals === 1 ? 'that portal' : 'those portals'}`;
+    return `${what.join(' and ')} (in ${where}), and deleting it would ${loss}`;
   } catch (err) {
     return `RemNote couldn't say whether something links to it (${errMsg(err)})`;
   }
@@ -2790,7 +2923,7 @@ export async function computeSyncPlan(
   const docs = await lookupDocs(plugin);
   const toRenameDocs = await docRenames(plugin, docs);
   for (const r of toRenameDocs) log?.log('plan', `  RENAME "${r.from}" → "${r.to}" (id=${r.rem._id}).`);
-  const { toFold: toFoldDuplicates, left: duplicatesLeft } = await findLookupDuplicates(plugin, docs, log);
+  const { toFold: toFoldDuplicates, left: duplicatesLeft, entries: lookupEntries } = await findLookupDuplicates(plugin, docs, log);
   ctx.foldsTo = new Map(toFoldDuplicates.map((d) => [d.duplicate._id, d.canonical._id]));
 
   if (!itemsDocs.length) {
@@ -3229,6 +3362,15 @@ export async function computeSyncPlan(
     }
   }
 
+  // What is left over in the lookup documents. Zotero's list has to be the whole one, or a name would only seem to be gone.
+  const folding = new Set(toFoldDuplicates.flatMap((d) => [d.duplicate._id, d.canonical._id]));
+  const toDropUnused =
+    items.length > 0 && !fetchTruncated && !suspect ? await findUnused(plugin, ctx, lookupEntries, items, folding) : [];
+  if (toDropUnused.length) {
+    const perDoc = [...new Set(toDropUnused.map((u) => u.docName))].map((doc) => `${doc} ${toDropUnused.filter((u) => u.docName === doc).length}`);
+    log?.log('plan', `Lookup bullets that no paper names and nothing links to, offered for deletion, unticked: ${perDoc.join(', ')}.`);
+  }
+
   // NOTES GUARD (R-034): held-back notes were never staged, but a run that held back many — or that
   // would rewrite a large share of the existing Zotero notes at once — is a sign RemNote was not
   // answering lookups, so even the notes it did build are left for the user to tick.
@@ -3284,6 +3426,7 @@ export async function computeSyncPlan(
     updateGroups: buildGroups(ctx, toUpdate),
     toMatch,
     toDelete: finalDelete,
+    toDropUnused,
     toRenameDocs,
     toFoldDuplicates,
     ...tags,
@@ -3701,6 +3844,8 @@ export interface ApplySelection {
   /** Remzot-written notes to move to Zotero's trash (R-031). Optional: absent means none. */
   toTrashNotes?: NoteTrashEntry[];
   toDelete: DeleteEntry[];
+  /** Left-over authors, journals, dates …, deleted after all else. Optional: absent means none. */
+  toDropUnused?: UnusedEntry[];
 }
 
 /** Callbacks for reporting per-item progress to the UI. */
@@ -3732,6 +3877,7 @@ export async function applySyncPlan(
   notesPushed: number;
   notesTrashed: number;
   deleted: number;
+  dropped: number;
 }> {
   const onItemDone = callbacks.onItemDone ?? (() => {});
 
@@ -4195,6 +4341,31 @@ export async function applySyncPlan(
     }
   }
 
+  // LAST, once every link of this run is made: the left-over lookup bullets that were ticked. Each is asked about again, with
+  // all that goes along. (This run itself has used none of them: it names only what Zotero names.)
+  let dropped = 0;
+  let dropFailed = 0;
+  for (const { id, name, docName, entry } of selection.toDropUnused ?? []) {
+    let ok = true;
+    try {
+      const top = await findRem(plugin, entry.rem._id);
+      if (top?.parent !== entry.rem.parent || (await remName(plugin, top)) !== entry.path[entry.path.length - 1]) throw new Error(CHANGED);
+      for (const e of withThoseUnder([entry])) {
+        const now = await findRem(plugin, e.rem._id);
+        if (!now || (await hasToStay(plugin, now, new Set(e.under.map((u) => u.rem._id)))))
+          throw new Error('it is used by now, or something was put on it; run "Get from Zotero" again');
+      }
+      await removeRemDeep(top, SAFE_DELETE_SUBTREE, log, `"${name}" in ${docName}`);
+      dropped += 1;
+    } catch (err) {
+      ok = false;
+      dropFailed += 1;
+      log?.log('apply', `  DELETE FAILED "${name}" in ${docName}: ${errMsg(err)}`);
+    }
+    onItemDone(id, ok);
+    await yieldToHost();
+  }
+
   // What later runs go by: that this library was synced (review F6), and whose it is. Tried twice. It is no reason to
   // call the whole run failed: applying it a second time would make every page twice (review F14).
   const noteSync = async (): Promise<void> => {
@@ -4211,9 +4382,9 @@ export async function applySyncPlan(
 
   log?.log(
     'apply',
-    `Finished. Created ${created} (${createFailed} failed), updated ${updated} (${updateFailed} failed), matched ${matched} (${matchFailed} failed), pushed ${pushed} (${pushFailed} failed), deleted ${deleted} (${deleteFailed} failed), status tag-backs ${statusTagged} (${statusTagFailed} failed).`
+    `Finished. Created ${created} (${createFailed} failed), updated ${updated} (${updateFailed} failed), matched ${matched} (${matchFailed} failed), pushed ${pushed} (${pushFailed} failed), deleted ${deleted} (${deleteFailed} failed), left-over lookup bullets deleted ${dropped} (${dropFailed} failed), status tag-backs ${statusTagged} (${statusTagFailed} failed).`
   );
-  return { renamed, folded, created, updated, matched, pushed, notesPushed, notesTrashed, deleted };
+  return { renamed, folded, created, updated, matched, pushed, notesPushed, notesTrashed, deleted, dropped };
 }
 
 // ───────────────────────── Single-item sync (on-page menu) ─────────────────────────

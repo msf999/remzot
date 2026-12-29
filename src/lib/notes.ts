@@ -724,6 +724,8 @@ const swallow = async <T,>(p: Promise<T>, fallback: T): Promise<T> => {
   }
 };
 
+export const isPortal = (rem: AnyRem): boolean => rem?.type === RemType.PORTAL;
+
 /**
  * Is this rem a SEARCH portal? RemNote keeps every document's References section — the
  * "N References · Hide" panel at the bottom — as one of these, stored INSIDE the document
@@ -732,8 +734,7 @@ const swallow = async <T,>(p: Promise<T>, fallback: T): Promise<T> => {
  * Items scan must skip it (R-031; confirmed by experiment 2026-11-05). Only portals pay a host call.
  */
 export const isSearchPortal = async (rem: AnyRem): Promise<boolean> =>
-  rem?.type === RemType.PORTAL &&
-  (await swallow(Promise.resolve(rem.getPortalType?.()), undefined)) === PORTAL_TYPE.SEARCH_PORTAL;
+  isPortal(rem) && (await swallow(Promise.resolve(rem.getPortalType?.()), undefined)) === PORTAL_TYPE.SEARCH_PORTAL;
 
 /**
  * Is this child one of RemNote's own powerup property rems rather than user content?

@@ -11,7 +11,7 @@ import {
   type SyncPlan,
 } from '../lib/sync';
 import { fetchTopItems, isAbortError } from '../lib/zoteroApi';
-import { fieldLabel, STORAGE } from '../lib/consts';
+import { fieldLabel, HIERARCHY, STORAGE } from '../lib/consts';
 import { SyncLog } from '../lib/log';
 
 const deleteReasonLabel = (reason: DeleteReason): string =>
@@ -26,6 +26,9 @@ const howToKeep: Partial<Record<DeleteReason, string>> = {
   'no-key': "to keep it, rename it to its paper's citation key, or merge it into the paper's page if there is one",
   'duplicate-key': "to keep the links, merge it into the paper's other page",
 };
+
+/** The row that holds a lookup document's unused bullets. */
+const unusedGroup = (docName: string): string => `grp:unused:${docName}`;
 
 /** Copy text to the clipboard, falling back to a hidden textarea + execCommand. */
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -179,6 +182,16 @@ export const ZoteroSync = () => {
       }))
     : [];
 
+  // Left-over authors, journals, dates …, by the document they are in (mo, 2026-12-29).
+  const unusedDocs = plan ? [...new Set(plan.toDropUnused.map((u) => u.docName))] : [];
+  const unusedRows: Row[] = unusedDocs.map((docName) => {
+    const rows = plan!.toDropUnused
+      .filter((u) => u.docName === docName)
+      .map((u) => ({ id: u.id, name: u.name, detail: u.under ? `with the ${u.under} under it` : undefined }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return { id: unusedGroup(docName), name: docName, childCountLabel: `${rows.length} unused`, children: rows };
+  });
+
   const categories: Category[] = plan
     ? [
         {
@@ -294,6 +307,12 @@ export const ZoteroSync = () => {
           })),
         },
         {
+          key: 'unused',
+          label: 'Delete unused authors, journals, dates…',
+          count: plan.toDropUnused.length,
+          rows: unusedRows,
+        },
+        {
           key: 'already',
           label: 'Already on Remnote',
           selectable: false,
@@ -340,12 +359,8 @@ export const ZoteroSync = () => {
     setFailed(new Set());
     setProgress(null);
     setApplied(false);
-    // "Already on Remnote" comes up collapsed by default (big, non-actionable list).
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      next.add('already');
-      return next;
-    });
+    // "Already on Remnote" comes up collapsed by default (big, non-actionable list), and so do the lists of unused bullets.
+    setCollapsed((prev) => new Set([...prev, 'already', ...Object.values(HIERARCHY).map(unusedGroup)]));
 
     const log = new SyncLog();
     logRef.current = log;
@@ -403,7 +418,7 @@ export const ZoteroSync = () => {
       }
       const linked = newPlan.toDelete.filter((e) => e.linked).length;
       if (linked) {
-        parts.push(`${linked} page(s) under Will delete start unticked, since other bullets link to them: each row says where.`);
+        parts.push(`${linked} page(s) under Will delete start unticked, since something elsewhere links to them or shows them: each row says where.`);
       }
       for (const r of newPlan.toRenameDocs) parts.push(`The document "${r.from}" will be renamed "${r.to}".`);
       const dateAddedOnly = newPlan.toUpdate.filter((e) =>
@@ -534,6 +549,12 @@ export const ZoteroSync = () => {
             : 'Everything is already in sync.'
         );
       }
+      // (They stand in no sync's way, so a list left as it is doesn't keep it from being "in sync".)
+      if (newPlan.toDropUnused.length) {
+        parts.push(
+          `${newPlan.toDropUnused.length} bullet(s) in ${[...new Set(newPlan.toDropUnused.map((u) => u.docName))].join(', ')} are left over: no paper has them, and nothing links to them. They are offered for deletion, unticked.`
+        );
+      }
       setStatus(parts.join(' '));
     } catch (err) {
       if (isAbortError(err)) {
@@ -567,6 +588,7 @@ export const ZoteroSync = () => {
     const toTrashNotes = plan.toTrashNotes.filter((e) => selected.has(e.id));
     const toFoldDuplicates = plan.toFoldDuplicates.filter((d) => selected.has(d.id));
     const toRenameDocs = plan.toRenameDocs.filter((r) => selected.has(r.id));
+    const toDropUnused = plan.toDropUnused.filter((u) => selected.has(u.id));
     const total =
       toRenameDocs.length +
       toFoldDuplicates.length +
@@ -576,7 +598,8 @@ export const ZoteroSync = () => {
       toPushTags.length +
       toPushNotes.length +
       toTrashNotes.length +
-      toDelete.length;
+      toDelete.length +
+      toDropUnused.length;
     if (total === 0) return;
 
     setBusy(true);
@@ -591,12 +614,12 @@ export const ZoteroSync = () => {
     let settled = 0;
     log.log(
       'run',
-      `Apply changes clicked — ${toCreate.length} create(s), ${toUpdate.length} update(s), ${toMatch.length} adoption(s), ${toRenameDocs.length} rename(s), ${toFoldDuplicates.length} fold(s), ${toPushTags.length} push(es), ${toPushNotes.length} note push(es), ${toTrashNotes.length} note(s) to trash, ${toDelete.length} delete(s).`
+      `Apply changes clicked — ${toCreate.length} create(s), ${toUpdate.length} update(s), ${toMatch.length} adoption(s), ${toRenameDocs.length} rename(s), ${toFoldDuplicates.length} fold(s), ${toPushTags.length} push(es), ${toPushNotes.length} note push(es), ${toTrashNotes.length} note(s) to trash, ${toDelete.length} delete(s), ${toDropUnused.length} unused lookup bullet(s) to delete.`
     );
     try {
-      const { renamed, folded, created, updated, matched, pushed, notesPushed, notesTrashed, deleted } = await applySyncPlan(
+      const { renamed, folded, created, updated, matched, pushed, notesPushed, notesTrashed, deleted, dropped } = await applySyncPlan(
         plugin,
-        { toRenameDocs, toFoldDuplicates, toCreate, toUpdate, toMatch, toPushTags, toPushNotes, toTrashNotes, toDelete },
+        { toRenameDocs, toFoldDuplicates, toCreate, toUpdate, toMatch, toPushTags, toPushNotes, toTrashNotes, toDelete, toDropUnused },
         ctx,
         {
           onItemDone: (id, ok) => {
@@ -608,15 +631,15 @@ export const ZoteroSync = () => {
         },
         log
       );
-      const okCount = renamed + folded + created + updated + matched + pushed + notesPushed + notesTrashed + deleted;
+      const okCount = renamed + folded + created + updated + matched + pushed + notesPushed + notesTrashed + deleted + dropped;
       const failCount = total - okCount;
       setStatus(
         `Done. ${renamed ? `Renamed ${renamed}, folded` : 'Folded'} ${folded}, created ${created}, updated ${updated}, matched ${matched}, pushed ${pushed}, ` +
-          `${notesPushed} note(s) pushed, ${notesTrashed} note(s) trashed, deleted ${deleted}.`
+          `${notesPushed} note(s) pushed, ${notesTrashed} note(s) trashed, deleted ${deleted}${dropped ? ` page(s) and ${dropped} unused bullet(s)` : ''}.`
       );
       await plugin.app.toast(
         `Zotero sync applied — ${created} created, ${updated} updated, ${matched} matched, ` +
-          `${pushed} pushed, ${notesPushed} notes, ${notesTrashed} trashed, ${folded} folded, ${renamed ? `${renamed} renamed, ` : ''}${deleted} deleted${failCount > 0 ? `, ${failCount} failed` : ''}.`
+          `${pushed} pushed, ${notesPushed} notes, ${notesTrashed} trashed, ${folded} folded, ${renamed ? `${renamed} renamed, ` : ''}${deleted + dropped} deleted${failCount > 0 ? `, ${failCount} failed` : ''}.`
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -654,6 +677,7 @@ export const ZoteroSync = () => {
       plan.toTrashNotes.filter((e) => selected.has(e.id)).length +
       plan.toFoldDuplicates.filter((d) => selected.has(d.id)).length +
       plan.toRenameDocs.filter((r) => selected.has(r.id)).length +
+      plan.toDropUnused.filter((u) => selected.has(u.id)).length +
       plan.toUpdate.filter((e) => e.changes.some((c) => selected.has(`${e.id}:${c.field}`))).length
     : 0;
   const canApply = !busy && !applied && selectedCount > 0;

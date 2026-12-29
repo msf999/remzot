@@ -92,12 +92,17 @@ source of truth**.
 The **Remzot: Open Zotero Sync** popup never changes anything until you say so. It groups the plan into
 collapsible, selectable categories — *Will rename* and *Will fold duplicate lookup rems* (its own lookup
 documents), *Will create*, *Will update*, *Will match (adopt)*, *Push to Zotero*, *Push notes to Zotero*, *Move
-notes to the Zotero trash*, *Will delete*, and read-only *Already on Remnote* — with a live fetch progress
-bar and a completion summary. When a fetch looks empty or truncated, deletions are left out. When most of your
-papers are missing from the library, or the User ID in the settings is another one than before, whatever would be
-created, matched or deleted starts unticked, with the reason. So does a page under *Will delete* that another bullet
-links to, such as a text that cites it: its row says where the links are, and how to keep the page. The on-page **Sync**
-and **Add** below act at once, without a preview.
+notes to the Zotero trash*, *Will delete*, *Delete unused authors, journals, dates…*, and read-only *Already on
+Remnote* — with a live fetch progress bar and a completion summary. When a fetch looks empty or truncated, deletions
+are left out. When most of your papers are missing from the library, or the User ID in the settings is another one than
+before, whatever would be created, matched or deleted starts unticked, with the reason. So does a page under *Will
+delete* that something else links to, has as a tag or shows in a portal, such as a text that cites it: its row says
+where, and how to keep the page. The on-page **Sync** and **Add** below act at once, without a preview.
+
+*Delete unused authors, journals, dates…* lists what is left over in Remzot's own documents: the old spelling of a name
+you corrected in Zotero, a journal, type or day that no item has any more, a collection you renamed. A bullet is listed
+only when no item in Zotero has it, nothing in Remnote links to it, and nothing of yours is on it or under it. These
+rows always start unticked. Your *Statuses* are never among them.
 
 ### On-page item menu
 On every synced item's page, below its properties, Remzot renders a quiet card with:
