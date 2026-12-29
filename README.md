@@ -95,8 +95,9 @@ documents), *Will create*, *Will update*, *Will match (adopt)*, *Push to Zotero*
 notes to the Zotero trash*, *Will delete*, and read-only *Already on Remnote* — with a live fetch progress
 bar and a completion summary. When a fetch looks empty or truncated, deletions are left out. When most of your
 papers are missing from the library, or the User ID in the settings is another one than before, whatever would be
-created, matched or deleted starts unticked, with the reason. The on-page **Sync** and **Add** below act at once,
-without a preview.
+created, matched or deleted starts unticked, with the reason. So does a page under *Will delete* that another bullet
+links to, such as a text that cites it: its row says where the links are, and how to keep the page. The on-page **Sync**
+and **Add** below act at once, without a preview.
 
 ### On-page item menu
 On every synced item's page, below its properties, Remzot renders a quiet card with:

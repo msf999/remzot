@@ -178,6 +178,8 @@ export interface DeleteEntry {
   mark: string;
   /** For a duplicate: the page that is kept. */
   keptId?: string;
+  /** Why its row starts unticked, in words: something outside the page links to it, or RemNote couldn't say (R-074). */
+  linked?: string;
 }
 
 /** An existing Remnote document that already matches a live Zotero item (no action needed). */
@@ -2643,6 +2645,45 @@ async function readAgain(
 
 const quoted = (text: string): string => `"${text.length > 40 ? `${text.slice(0, 39)}…` : text}"`;
 
+/** The document a bullet is in, by its name: the closest one, else whatever is at the top. */
+async function documentOf(plugin: RNPlugin, rem: PluginRem): Promise<string> {
+  let at = rem;
+  for (let up: PluginRem | undefined = rem; up; up = at.parent ? await findRem(plugin, at.parent) : undefined) {
+    at = up;
+    if (await at.isDocument()) break;
+  }
+  return quoted((await remName(plugin, at)) || '(untitled)');
+}
+
+/**
+ * What stands against deleting a page, in words: the bullets elsewhere that link to it or to something in it, from a text, a
+ * `\cite`, a card's back or a property (mo, 2026-12-29; R-074). RemNote would show each as a link to a deleted bullet. Undefined when
+ * there is none. A search that names the page doesn't count, nor do a tag and a portal, which RemNote tells apart from links
+ * (live, 2026-12-29); none of mo's pages has either.
+ */
+async function linkedWhy(plugin: RNPlugin, page: PluginRem): Promise<string | undefined> {
+  try {
+    const own = [page, ...(await page.getDescendants())];
+    const inside = new Set(own.map((r) => r._id));
+    const from = new Map<string, PluginRem>();
+    for (let i = 0; i < own.length; i += 100) {
+      const lists = await Promise.all(own.slice(i, i + 100).map((r) => r.remsReferencingThis()));
+      if (!lists.every(Array.isArray)) throw new Error('it answered no list');
+      for (const r of lists.flat()) if (!inside.has(r._id) && !(await isSearchPortal(r))) from.set(r._id, r);
+    }
+    if (!from.size) return undefined;
+    const docs = new Set<string>();
+    for (const r of [...from.values()].slice(0, 20)) docs.add(await documentOf(plugin, r));
+    const [first, second] = docs;
+    const where = docs.size > 2 || from.size > 20 ? `${[first, second].filter(Boolean).join(', ')} and more` : [...docs].join(' and ');
+    return from.size === 1
+      ? `1 bullet elsewhere links to it (in ${where}), and deleting it would break that link`
+      : `${from.size} bullets elsewhere link to it (in ${where}), and deleting it would break those links`;
+  } catch (err) {
+    return `RemNote couldn't say whether something links to it (${errMsg(err)})`;
+  }
+}
+
 /**
  * Which bullets of a page hold the links to these rems, in words, '' if none does. RemNote shows such a link as a missing
  * bullet, without the id that `heldBackWhy` names. The page's own properties are left out, as they are in its note.
@@ -3174,13 +3215,14 @@ export async function computeSyncPlan(
     try {
       entry.mark = await contentMark(entry.rem, ctx.foldsTo);
       if (entry.reason === 'duplicate-key') entry.keptId = winnerIds.get(entry.key);
+      entry.linked = await linkedWhy(plugin, entry.rem);
       finalDelete.push(entry);
       const why = entry.keptId
         ? `duplicate of key ${entry.key}, kept oldest doc id=${entry.keptId}`
         : entry.key
         ? `key ${entry.key} no longer in Zotero`
         : 'no Zotero key stored';
-      tellDelete(`  DELETE ${shown} — ${why} ${at}.`);
+      tellDelete(`  DELETE ${shown} — ${why} ${at}.${entry.linked ? ` Left unticked: ${entry.linked}.` : ''}`);
     } catch (err) {
       leftAlone += 1;
       log?.log('plan', `  LEFT ALONE ${shown} — what is under it can't be read (${errMsg(err)}; id=${entry.rem._id}).`);
@@ -3805,6 +3847,8 @@ export async function applySyncPlan(
     try {
       const page = await asPreviewed(entry.rem, entry.key);
       if ((await contentMark(page, ctx.foldsTo)) !== entry.mark) throw new Error(CHANGED);
+      const linked = entry.linked ? undefined : await linkedWhy(plugin, page); // what its row said, the user has seen
+      if (linked) throw new Error(`${linked}; run "Get from Zotero" again`);
       if (entry.reason === 'missing-from-zotero' && notAsked) throw new Error(`can't tell whether its paper is still gone — ${notAsked}`);
       if (entry.reason === 'missing-from-zotero' && inZotero.has(entry.key)) throw new Error('its paper is in Zotero again');
       if (entry.reason === 'duplicate-key') {

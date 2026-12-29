@@ -21,6 +21,12 @@ const deleteReasonLabel = (reason: DeleteReason): string =>
     ? 'duplicate of another synced item'
     : 'removed from Zotero';
 
+/** What keeps a page that something links to, beside leaving it unticked (R-074). */
+const howToKeep: Partial<Record<DeleteReason, string>> = {
+  'no-key': "to keep it, rename it to its paper's citation key, or merge it into the paper's page if there is one",
+  'duplicate-key': "to keep the links, merge it into the paper's other page",
+};
+
 /** Copy text to the clipboard, falling back to a hidden textarea + execCommand. */
 async function copyToClipboard(text: string): Promise<boolean> {
   try {
@@ -278,7 +284,13 @@ export const ZoteroSync = () => {
           rows: plan.toDelete.map((e) => ({
             id: e.id,
             name: e.name || '(untitled)',
-            detail: deleteReasonLabel(e.reason),
+            // Why it goes; and when something links to it, why it starts unticked, and what to do (mo, 2026-12-29).
+            detail: [
+              deleteReasonLabel(e.reason),
+              ...(e.linked ? [`starts unticked: ${e.linked}`, howToKeep[e.reason]] : []),
+            ]
+              .filter(Boolean)
+              .join(' · '),
           })),
         },
         {
@@ -364,7 +376,8 @@ export const ZoteroSync = () => {
         ),
         // Unticked when they may follow from the wrong library, or from pages RemNote didn't give (review F3, F6).
         ...(newPlan.suspect ? [] : [...newPlan.toCreate, ...newPlan.toMatch]).map((e) => e.id),
-        ...newPlan.toDelete.filter((e) => !newPlan.suspect || e.reason === 'duplicate-key').map((e) => e.id),
+        // Nor is a page ticked that something links to (R-074).
+        ...newPlan.toDelete.filter((e) => (!newPlan.suspect || e.reason === 'duplicate-key') && !e.linked).map((e) => e.id),
         // So are a suspicious run's tag pushes: many papers' properties didn't come back (R-064 review), or very many
         // would lose tags and get none, and then each that takes a tag away.
         ...(newPlan.tagPushesSuspect ? [] : newPlan.toPushTags.filter((e) => !newPlan.tagLossSuspect || !e.removes.length)).map((e) => e.id),
@@ -387,6 +400,10 @@ export const ZoteroSync = () => {
         parts.push(
           `${newPlan.suspect}. So what would be created, matched or deleted is left unticked: tick it only if you expected this. If not, check the settings, or wait a minute and click Get from Zotero again.`
         );
+      }
+      const linked = newPlan.toDelete.filter((e) => e.linked).length;
+      if (linked) {
+        parts.push(`${linked} page(s) under Will delete start unticked, since other bullets link to them: each row says where.`);
       }
       for (const r of newPlan.toRenameDocs) parts.push(`The document "${r.from}" will be renamed "${r.to}".`);
       const dateAddedOnly = newPlan.toUpdate.filter((e) =>
