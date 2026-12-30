@@ -4,6 +4,7 @@ import {
   applySyncPlan,
   buildSyncContext,
   computeSyncPlan,
+  holdsOwn,
   registeredPowerup,
   type EntryGroup,
   type DeleteEntry,
@@ -23,7 +24,9 @@ const deleteReason = (e: DeleteEntry): string =>
 
 /** What keeps a page that has something on it, or that something links to, beside leaving it unticked (R-074). */
 const howToKeep = (e: DeleteEntry): string =>
-  e.reason === 'missing-from-zotero'
+  e.loose
+    ? 'to keep it, move it out of Items'
+    : e.reason === 'missing-from-zotero'
     ? "to keep it, take its paper out of Zotero's trash, or move the page out of Items"
     : e.reason === 'duplicate-key' || e.twin
     ? "to keep what is on it, and links to it, merge it into the paper's other page"
@@ -31,6 +34,19 @@ const howToKeep = (e: DeleteEntry): string =>
 
 const bullets = (n: number): string => `${n} bullet${n === 1 ? '' : 's'}`;
 const lines = (n: number): string => `${n} line${n === 1 ? '' : 's'}`;
+
+/** What of the user's a page to delete holds, in words (review S-06; mo, 2026-12-30; JX-02, JX-06). */
+const whatIsOn = (e: DeleteEntry): string => {
+  if (!holdsOwn(e)) return 'nothing on it';
+  const on = [
+    e.holds && `${bullets(e.holds)} on it`,
+    e.back && 'a text on its back',
+    e.lost && `${bullets(e.lost)} on it that RemNote names, but doesn't give just now`,
+  ].filter(Boolean);
+  const all = on.length > 2 ? `${on[0]}, ${on[1]} and ${on[2]}` : on.join(' and ');
+  if (e.loose) return `starts unticked: it is a bullet, not a page${all && `, with ${all}`}`;
+  return `starts unticked: ${all}, which would go with it`;
+};
 
 /** The row that holds a lookup document's unused bullets. */
 const unusedGroup = (docName: string): string => `grp:unused:${docName}`;
@@ -261,6 +277,7 @@ export const ZoteroSync = () => {
               e.adds.length && `adds ${e.adds.join(', ')}`,
               e.removes.length && `removes ${e.removes.join(', ')}`,
               e.unread && `leaves out ${e.unread} tag${e.unread === 1 ? '' : 's'} RemNote can't read just now`,
+              e.beside && `starts unticked: a second page of this paper has ${e.beside.join(', ')} — to keep ${e.beside.length === 1 ? 'it' : 'them'}, add ${e.beside.length === 1 ? 'it' : 'them'} to this page, too`,
             ]
               .filter(Boolean)
               .join(' · '),
@@ -315,9 +332,9 @@ export const ZoteroSync = () => {
             // links to it (mo, 2026-12-29). Then also what to do.
             detail: [
               deleteReason(e),
-              e.holds ? `starts unticked: ${bullets(e.holds)} on it, which would go with it` : 'nothing on it',
-              e.linked && `${e.holds ? '' : 'starts unticked: '}${e.linked}`,
-              (e.linked || e.holds) && howToKeep(e),
+              whatIsOn(e),
+              e.linked && `${holdsOwn(e) ? '' : 'starts unticked: '}${e.linked}`,
+              (e.linked || holdsOwn(e)) && howToKeep(e),
             ]
               .filter(Boolean)
               .join(' · '),
@@ -406,20 +423,22 @@ export const ZoteroSync = () => {
         ...newPlan.toUpdate.flatMap((e) =>
           e.changes.filter((c) => c.field !== 'status' || !newPlan.tagLossSuspect).map((c) => `${e.id}:${c.field}`)
         ),
-        // Unticked when they may follow from the wrong library, or from pages RemNote didn't give (review F3, F6).
-        ...(newPlan.suspect ? [] : [...newPlan.toCreate, ...newPlan.toMatch]).map((e) => e.id),
+        // Unticked when they may follow from the wrong library, or from pages RemNote didn't give (review F3, F6; JX-03).
+        ...(newPlan.suspect || newPlan.pagesUntold ? [] : newPlan.toCreate).map((e) => e.id),
+        ...(newPlan.suspect ? [] : newPlan.toMatch.filter((e) => e.resume || !newPlan.pagesUntold)).map((e) => e.id),
         // Nor is a page ticked that something links to (R-074), or that has something on it (mo, 2026-12-30).
-        ...newPlan.toDelete.filter((e) => (!newPlan.suspect || e.reason === 'duplicate-key') && !e.linked && !e.holds).map((e) => e.id),
+        ...newPlan.toDelete.filter((e) => (!newPlan.suspect || e.reason === 'duplicate-key') && !e.linked && !holdsOwn(e)).map((e) => e.id),
         // So are a suspicious run's tag pushes: many papers' properties didn't come back (R-064 review), or very many
-        // would lose tags and get none, and then each that takes a tag away.
-        ...(newPlan.tagPushesSuspect ? [] : newPlan.toPushTags.filter((e) => !newPlan.tagLossSuspect || !e.removes.length)).map((e) => e.id),
+        // would lose tags and get none, and then each that takes a tag away. So does each of these when RemNote didn't give all
+        // pages: another one may have it. And one that takes away what a second page has (JX-14).
+        ...(newPlan.tagPushesSuspect ? [] : newPlan.toPushTags.filter((e) => !((newPlan.tagLossSuspect || newPlan.pagesUntold) && e.removes.length) && !e.beside)).map((e) => e.id),
         // A suspicious run's note pushes start unticked (R-034): applying them could overwrite
         // hundreds of Zotero notes with versions missing lines. New ones also do while Zotero keeps back a note that
-        // may be one of them (FX-07), and so does each that would replace a note the user may have edited in Zotero (R-083).
-        // …or one that was written from a page RemNote doesn't have any more (review S-02).
+        // may be one of them (FX-07), or may keep back all of them (JX-10), and so does each that would replace a note the
+        // user may have edited in Zotero (R-083), or one that was written from a page RemNote doesn't have any more (review S-02).
         ...(newPlan.notesSuspect
           ? []
-          : newPlan.toPushNotes.filter((e) => (e.noteKey || !newPlan.notesMissing) && !e.resaved && e.strayed === undefined)
+          : newPlan.toPushNotes.filter((e) => (e.noteKey || !(newPlan.notesMissing || newPlan.notesUnsure)) && !e.resaved && e.strayed === undefined)
         ).map((e) => e.id),
       ];
       setSelected(new Set(allIds));
@@ -437,17 +456,22 @@ export const ZoteroSync = () => {
           `${newPlan.suspect}. So what would be created, matched or deleted is left unticked: tick it only if you expected this. If not, check the settings, or wait a minute and click Get from Zotero again.`
         );
       }
+      if (newPlan.pagesUntold) {
+        parts.push(
+          `${newPlan.pagesUntold}. So a paper may have a page that wasn't seen. What would be created or matched is left unticked, and so is each tag push that takes a tag away. Wait a minute and click Get from Zotero again; if it stays so, tick what you know to be right.`
+        );
+      }
       const linked = newPlan.toDelete.filter((e) => e.linked).length;
       if (linked) {
         parts.push(`${linked} page(s) under Will delete start unticked, since something elsewhere links to them or shows them: each row says where.`);
       }
-      const holding = newPlan.toDelete.filter((e) => e.holds).length;
+      const holding = newPlan.toDelete.filter(holdsOwn).length;
       if (holding) {
-        parts.push(`${holding} page(s) under Will delete start unticked, since they have bullets on them, which would go with them: each row says how many, and what keeps them.`);
+        parts.push(`${holding} row(s) under Will delete start unticked, since something of yours would go with them, such as bullets on a page: each row says what, and how to keep it.`);
       }
       if (newPlan.pagesInside) {
         parts.push(
-          `${newPlan.pagesInside} paper(s) have their page inside another one under Zotero › Items, such as a folder: it was left as it is, and not synced. The Log names them; move them directly under Items to have them synced.`
+          `${newPlan.pagesInside} page(s) of papers stand inside another page under Zotero › Items, such as a folder: they were left as they are, and not synced. The Log names them; move them directly under Items to have them synced.`
         );
       }
       for (const r of newPlan.toRenameDocs) parts.push(`The document "${r.from}" will be renamed "${r.to}".`);
@@ -513,14 +537,12 @@ export const ZoteroSync = () => {
       if (newPlan.notesSuspect) {
         parts.push(
           `Note pushes look unreliable this run: ${newPlan.notesSuspect}. So the ${newPlan.toPushNotes.length} note push(es) are left unticked. Wait a minute and click Get from Zotero again; tick them only if you expected this many.${
-            newPlan.notesHeldBack
-              ? " If notes stay held back, links in them point at rems that are gone: the Log lists them. Press Sync twice on such a paper's page to send its note as it reads."
-              : ''
+            newPlan.notesHeldBack ? ' If notes stay held back, the Log lists them, and says what helps.' : ''
           }`
         );
       } else if (newPlan.notesHeldBack) {
         parts.push(
-          `${newPlan.notesHeldBack} note(s) held back — part of their doc couldn't be read (RemNote still loading, or a link to a missing rem); the Log lists them. If it stays so, press Sync twice on the paper's page: that sends its note as it reads.`
+          `${newPlan.notesHeldBack} note(s) held back — part of their doc couldn't be read (RemNote still loading, or a link to a missing rem); the Log lists them, and says what helps if it stays so.`
         );
       }
       if (newPlan.looksUntold) {
@@ -534,6 +556,11 @@ export const ZoteroSync = () => {
         );
       }
       if (newPlan.notesBarred) parts.push(`Your notes were neither compared nor sent: ${newPlan.notesBarred}, then click Get from Zotero again.`);
+      if (newPlan.notesUnsure && newPlan.toPushNotes.length) {
+        parts.push(
+          `${newPlan.notesUnsure}. So new notes are left unticked, since each may be a second copy. Click Get from Zotero again in a minute; tick them if Remzot has sent no notes to this library yet.`
+        );
+      }
       if (newPlan.notesTooLong) {
         parts.push(
           `${newPlan.notesTooLong} note(s) are longer than the 500,000 characters Zotero takes, so they can't be pushed; the Log lists them.`
@@ -580,6 +607,7 @@ export const ZoteroSync = () => {
         !newPlan.collectionsUnknown &&
         !newPlan.leftAlone &&
         !newPlan.pagesInside &&
+        !newPlan.pagesUntold &&
         !newPlan.suspect &&
         !newPlan.emptyLibrarySkippedDeletes &&
         !newPlan.partialFetchSkippedDeletes

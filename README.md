@@ -65,7 +65,8 @@ adopts, else through a row in the preview.
 > Remzot itself adds come without them.
 
 If you use Remnote on several computers, let it finish syncing before you run Remzot: one that doesn't have your latest
-edits yet would offer the older tags. The next sync from a computer that has them puts that right.
+edits yet would offer the older tags. The next sync from a computer that has them puts that right. Sync a Zotero library with
+one knowledge base only: two would write their own links into the same notes, each after the other, for good.
 
 **Notes.** What you write in an item's document is copied to Zotero as **one child note** of that item, as close to 1:1
 as a Zotero note can be: the whole outline with its headings, numbers, to-dos, quotes, code, dividers and gaps,
@@ -73,7 +74,8 @@ formulas (`\ce{…}` included), pictures in their size, links, tags and colours,
 what a portal shows, and the pages inside the document. At its end, under *Referenced by*, stands the text of every bullet
 elsewhere in Remnote that links to the item. The document's properties stay out, since Zotero has them itself, and so do
 the rows that Incremental Everything puts under a bullet (*Next Rep Date*, *Priority* and the like): a review changes no
-note. A bullet that you marked private in Remnote reads *🔒 Private*, as do the bullets under it and every link to one of them.
+note. A bullet that you marked private in Remnote reads *🔒 Private*, as do the bullets under it, and every link or tag that is one of
+them, also in the middle of another bullet's text. (A note you opened or edited in Zotero shows what it did until it is replaced.)
 What can't be the same: Zotero folds nothing and numbers every level 1, 2, 3, and Remnote doesn't tell plugins which
 choice of a multiple-choice card is the right one, nor what a theme or custom CSS changes.
 
@@ -106,15 +108,15 @@ Remnote* — with a live fetch progress bar and a completion summary.
 
 > [!WARNING]
 > ***Will delete* takes what you wrote along.** It lists the document of an item that is no longer in your Zotero library
-> (its trash is enough, and so is merging it into another item there), an item's second document, and any other document in
-> `Zotero / Items` without a Zotero key, such as a page you made there yourself. Only a document with nothing on it, that
-> nothing links to, starts ticked. The row of any other says how many bullets are on it, and what keeps it. What Remzot
-> deletes goes to Remnote's Trash, a large document in pieces.
+> (its trash is enough, and so is merging it into another item there), an item's second document, and anything else in
+> `Zotero / Items` without a Zotero key, such as a page you made there yourself, or a bullet you typed there. Only a document
+> with nothing on it, that nothing links to, starts ticked. The row of any other says what is on it, and how to keep it. What
+> Remzot deletes goes to Remnote's Trash, a large document in pieces.
 
 When a fetch looks empty or truncated, deletions are left out (but for an item's second document). When most of your
 papers are missing from the library, or the User ID in the settings is another one than before, whatever would be
-created, matched or deleted starts unticked, with the reason. So does a page under *Will delete* that has bullets on it,
-or that something else links to, has as a tag or shows in a portal, such as a text that cites it: its row says how many
+created, matched or deleted starts unticked, with the reason. So does a page under *Will delete* that has something of yours
+on it, or that something else links to, has as a tag or shows in a portal, such as a text that cites it: its row says what
 and where, and how to keep the page. The on-page **Sync** and **Add** below act at once, without a preview.
 
 *Delete unused authors, journals, dates…* lists what is left over in Remzot's own documents: the old spelling of a name

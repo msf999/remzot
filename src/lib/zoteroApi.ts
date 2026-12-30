@@ -723,10 +723,12 @@ export interface ZoteroNote {
   version: number;
   parentItem?: string;
   note: string;
+  /** When it was made, by Zotero's clock. */
+  dateAdded?: string;
 }
 
 /** A note as Zotero's lists give it. */
-type RawNote = ListEntry & { data?: { key?: string; version?: number; parentItem?: string; note?: string; deleted?: unknown } };
+type RawNote = ListEntry & { data?: { key?: string; version?: number; parentItem?: string; note?: string; dateAdded?: string; deleted?: unknown } };
 
 /** Zotero leaves the trash out of its lists; this guards it anyway, so a note Remzot moved to the trash is never
  *  offered again or written to (R-031). */
@@ -738,6 +740,7 @@ const toNotes = (raw: RawNote[]): ZoteroNote[] =>
       version: r.data?.version ?? r.version ?? 0,
       parentItem: r.data?.parentItem,
       note: r.data?.note ?? '',
+      dateAdded: r.data?.dateAdded,
     }));
 
 /**

@@ -11,7 +11,7 @@
  */
 import type { PluginRem, RNPlugin, RichTextInterface } from '@remnote/plugin-sdk';
 import { HIERARCHY, SLOTS, ZOTERO_ITEM_POWERUP } from './consts';
-import { safeRichTextToString } from './notes';
+import { aMomentLater, safeRichTextToString } from './notes';
 
 /** A DOI without the ways it is written around it ("https://doi.org/…", "doi.org/…", "doi: …"), its case kept. */
 export function bareDoi(raw: string | undefined | null): string {
@@ -74,7 +74,8 @@ export async function findItemsDocs(plugin: RNPlugin): Promise<PluginRem[]> {
 
 /**
  * Every rem with the Zotero Item tag, wherever it stands: the papers' pages, asked for in a second way (~50-200 ms for
- * 1,500). RemNote leaves out of a list any rem whose read failed. Throws when RemNote refuses.
+ * 1,500). RemNote leaves out of a list any rem whose read failed. Throws when RemNote refuses. An empty list can mean that,
+ * too: RemNote answers one when it doesn't find the rem it is asked about (its code, 2026-12-30).
  */
 export async function papersPages(plugin: RNPlugin): Promise<PluginRem[]> {
   const powerup = await plugin.powerup.getPowerupByCode(ZOTERO_ITEM_POWERUP);
@@ -82,23 +83,117 @@ export async function papersPages(plugin: RNPlugin): Promise<PluginRem[]> {
 }
 
 /**
- * Those of these pages that are in Items, but not directly: in a folder that the user made there, or under another
- * paper's page (review G-01, 2026-12-30).
+ * Those of these pages that are in Items, but not directly (`inside`): in a folder that the user made there, or under another
+ * paper's page (review G-01, 2026-12-30). And those of which that can't be told (`unplaced`), since RemNote doesn't give
+ * something they stand in, also not a moment later: taken for pages elsewhere, their papers would get a second one (JX-03).
  */
-export async function pagesDeeper(plugin: RNPlugin, itemsDocs: PluginRem[], pages: PluginRem[]): Promise<PluginRem[]> {
-  const inItems = new Map(itemsDocs.map((doc) => [doc._id, true]));
-  const isInItems = async (id: string | null | undefined, deep = 0): Promise<boolean> => {
+export async function pagesDeeper(
+  plugin: RNPlugin,
+  itemsDocs: PluginRem[],
+  pages: PluginRem[]
+): Promise<{ inside: PluginRem[]; unplaced: PluginRem[] }> {
+  const places = new Map<string, boolean | undefined>(itemsDocs.map((doc) => [doc._id, true]));
+  const isInItems = async (id: string | null | undefined, deep = 0): Promise<boolean | undefined> => {
     if (!id || deep > 100) return false;
-    const known = inItems.get(id);
-    if (known !== undefined) return known;
-    const is = await isInItems((await plugin.rem.findOne(id))?.parent, deep + 1);
-    inItems.set(id, is);
+    if (places.has(id)) return places.get(id);
+    let above = await plugin.rem.findOne(id);
+    if (!above && (await aMomentLater(plugin, [id]))) above = await plugin.rem.findOne(id);
+    const is = above && (await isInItems(above.parent, deep + 1));
+    places.set(id, is);
     return is;
   };
-  const out: PluginRem[] = [];
-  for (const page of pages)
-    if (!itemsDocs.some((doc) => doc._id === page.parent) && (await isInItems(page.parent))) out.push(page);
-  return out.sort(byAge);
+  const out = { inside: [] as PluginRem[], unplaced: [] as PluginRem[] };
+  for (const page of [...pages].sort(byAge)) {
+    if (itemsDocs.some((doc) => doc._id === page.parent)) continue;
+    const is = await isInItems(page.parent);
+    if (is !== false) (is ? out.inside : out.unplaced).push(page);
+  }
+  return out;
+}
+
+/**
+ * What these rems name among their children, though no list had it (`seen`). RemNote leaves out of a list any rem whose read
+ * failed, without a word, but still names it here (for a rem that it has loaded; else it names none). `found`: those it gives
+ * when it is asked for them, and that still stand there; `lost`: the ids of those it doesn't give, also not a moment later.
+ */
+export async function namedOnly(
+  plugin: RNPlugin,
+  parents: PluginRem[],
+  seen: ReadonlySet<string>
+): Promise<{ found: PluginRem[]; lost: string[] }> {
+  const named = [...new Set(parents.flatMap((rem) => (rem.children as string[] | undefined) ?? []))].filter((id) => !seen.has(id));
+  const there = new Map<string, PluginRem>();
+  const left = (): string[] => named.filter((id) => !there.has(id));
+  const ask = async (): Promise<void> => {
+    for (const rem of (await plugin.rem.findMany(left())) ?? []) if (rem) there.set(rem._id, rem);
+  };
+  if (named.length) await ask();
+  if (left().length && (await aMomentLater(plugin, left()))) await ask();
+  const ids = new Set(parents.map((rem) => rem._id));
+  // (Only those that still stand there: the list is a cache, and may name one that was moved since.)
+  return { found: [...there.values()].filter((rem) => ids.has(rem.parent ?? '')), lost: left() };
+}
+
+/**
+ * The papers' pages in Items that its own list doesn't show, by their keys: inside another page, or left out of the list. Of two
+ * for one paper, the first. Throws when RemNote doesn't say, or names a page that it doesn't give. `some`: there are papers'
+ * pages, so that a list without any is no answer.
+ */
+export async function unlistedPages(plugin: RNPlugin, some: boolean): Promise<Map<string, PluginRem>> {
+  const docs = await findItemsDocs(plugin);
+  const listed = new Set((await Promise.all(docs.map((doc) => doc.getChildrenRem()))).flat().map((rem) => rem._id));
+  const tagged = await papersPages(plugin);
+  if (some && !tagged.length) throw new Error("RemNote doesn't say which pages are papers'");
+  const direct = tagged.filter((rem) => !listed.has(rem._id) && docs.some((doc) => doc._id === rem.parent));
+  const { inside, unplaced } = await pagesDeeper(plugin, docs, tagged);
+  const { found, lost } = await namedOnly(plugin, docs, new Set([...listed, ...direct.map((rem) => rem._id)]));
+  if (lost.length) throw new Error(`RemNote doesn't give ${lost.length} of the pages it names under Zotero › Items`);
+  const pages = [...direct, ...found, ...inside, ...unplaced];
+  const keys = await keysOf(pages);
+  const out = new Map<string, PluginRem>();
+  pages.forEach((page, i) => keys[i] && !out.has(keys[i]) && out.set(keys[i], page));
+  return out;
+}
+
+/** The Zotero key on each of these rems, '' for none. */
+export async function keysOf(rems: PluginRem[]): Promise<string[]> {
+  const out: string[] = [];
+  for (let i = 0; i < rems.length; i += 100)
+    out.push(...(await Promise.all(rems.slice(i, i + 100).map(async (rem) => ((await rem.getPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.key)) ?? '').trim()))));
+  return out;
+}
+
+/**
+ * The other pages of a paper in Items, beside this one (`others`), and `first`, if one of them is the page that a library sync
+ * keeps up for the paper instead of this one (review G-19): the oldest of those directly in Items, else the oldest of those
+ * deeper in it. A page elsewhere counts only when there is no other. Asked anew, in both ways that RemNote has, and throws when
+ * it doesn't say: a page taken for the only one sends its tags and its note to Zotero over those of the paper's own (JX-05).
+ */
+export async function pagesBeside(
+  plugin: RNPlugin,
+  page: PluginRem,
+  key: string
+): Promise<{ first?: PluginRem; others: PluginRem[] }> {
+  const docs = await findItemsDocs(plugin);
+  if (!docs.length) throw new Error("RemNote doesn't give Zotero › Items");
+  const listed = (await Promise.all(docs.map((doc) => doc.getChildrenRem()))).flat();
+  const tagged = await papersPages(plugin);
+  if (!tagged.length) throw new Error("RemNote doesn't say which pages are papers'");
+  const all = new Map([...listed, ...tagged, page].map((rem) => [rem._id, rem]));
+  const { found, lost } = await namedOnly(plugin, docs, new Set(all.keys()));
+  if (lost.length) throw new Error(`RemNote doesn't give ${lost.length} of the pages it names under Zotero › Items`);
+  for (const rem of found) all.set(rem._id, rem);
+  const rems = [...all.values()];
+  const keys = await keysOf(rems);
+  const same = rems.filter((rem, i) => keys[i] === key || rem._id === page._id);
+  if (same.length < 2) return { others: [] };
+  const { inside, unplaced } = await pagesDeeper(plugin, docs, same);
+  const rank = (rem: PluginRem): number => (docs.some((doc) => doc._id === rem.parent) ? 0 : inside.some((r) => r._id === rem._id) ? 1 : 2);
+  const [first] = same.sort((a, b) => rank(a) - rank(b) || byAge(a, b));
+  // (One directly in Items comes before all others, wherever they stand.)
+  if (unplaced.length && rank(first) > 0) throw new Error("RemNote doesn't say where the paper's pages stand");
+  const others = same.filter((rem) => rem._id !== page._id && (rank(rem) < 2 || unplaced.includes(rem)));
+  return { ...(first._id === page._id || rank(first) === 2 ? {} : { first }), others };
 }
 
 /** A paper's DOI as its page has it: '' when it has none, null when the property links to a rem RemNote
@@ -182,8 +277,9 @@ async function read(plugin: RNPlugin): Promise<Library> {
     library.items = docs[0];
     // Those in a folder come after them all: a page directly in Items is the one that a sync goes by.
     if (deeper.at < Date.now() - KEEP_MS) {
-      const inside = await papersPages(plugin).then((all) => pagesDeeper(plugin, docs, all)).catch(() => []);
-      deeper = { at: Date.now(), ids: inside.map((page) => page._id) };
+      const inside = await papersPages(plugin).then((all) => pagesDeeper(plugin, docs, all)).catch(() => undefined);
+      // (Not said, or not of all: what is known is used, and it is asked for again the next time.)
+      if (inside) deeper = { at: inside.unplaced.length ? 0 : Date.now(), ids: inside.inside.map((page) => page._id) };
     }
     if (deeper.ids.length) listed.push(...((await plugin.rem.findMany(deeper.ids)) ?? []).filter((page) => page && !docs.some((doc) => doc._id === page.parent)));
   } catch {
