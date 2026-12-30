@@ -33,8 +33,8 @@ async function onActivate(plugin: ReactRNPlugin) {
     id: SETTINGS.apiKey,
     title: 'Zotero API Key',
     description:
-      'Create a key at https://www.zotero.org/settings/keys. Enable read AND write access — write ' +
-      'is needed to push Status/Rating/Tags and your notes back to Zotero, and to add papers to it ' +
+      'Create a key at https://www.zotero.org/settings/keys. Allow library access, notes access AND write ' +
+      'access — write is needed to push Status/Rating/Tags and your notes back to Zotero, and to add papers to it ' +
       '(a read-only key still works for one-way import).',
   });
 

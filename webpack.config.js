@@ -112,6 +112,7 @@ if (isProd) {
   // for more information, see https://webpack.js.org/configuration/dev-server
   config.devServer = {
     port: 8080,
+    host: 'localhost', // this computer only: without it the server answers on every network the computer is in
     open: true,
     // No live-reload client (as in mo's Incremental Everything fork; 2026-11-29): RemNote runs widgets in
     // sandboxed frames (Origin: null), which the dev server's WebSocket check rejects, so the client only

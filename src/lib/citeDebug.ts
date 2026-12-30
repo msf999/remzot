@@ -579,7 +579,8 @@ export function verdictFor(s: CheckState, menu: MenuState | null | undefined, no
         d.zotero === 'no-key' ? 'The page has no Zotero key, so Zotero was not asked.' : `Zotero couldn't be asked: ${d.zoteroError}`,
         d.zotero === 'no-key'
           ? 'Run Remzot: Open Zotero Sync. Listed under Will match, this page gets its key and DOI when you apply; ' +
-              "listed under Will delete, its name isn't a Zotero citation key — rename it to the key first."
+              "listed under Will delete, its name isn't the citation key of a paper without a page — rename it to that key first, " +
+              'or merge it into the page the paper has already, if its row says so.'
           : "Press Run again. If Zotero still can't be asked, check the Zotero User ID and API Key in Remzot's settings."
       );
     }

@@ -482,7 +482,7 @@ export const ConvertCitations = () => {
                         {refOptions}
                       </select>
                       <span className="shrink-0 text-xs" style={{ width: '15rem', color: shown ? (outcome.ok ? POSITIVE : NEGATIVE) : status.color }}>
-                        {shown ? `${outcome.ok ? '✅' : '❌'} ${outcome.ok ? outcomeText(outcome) : outcome.message}` : status.text}
+                        {shown ? `${outcome.ok ? '✅' : '❌'} ${outcome.ok ? [outcomeText(outcome), outcome.notFiled].filter(Boolean).join('. ') : outcome.message}` : status.text}
                       </span>
                     </div>
                   );
@@ -610,7 +610,7 @@ export const ConvertCitations = () => {
               await plugin.app.toast(ok ? 'Log copied to the clipboard.' : "Couldn't copy the log.");
             }}
             aria-label="Copy the log to the clipboard"
-            title="Copy the log to the clipboard"
+            title="Copy the log to the clipboard. It holds names of papers and pages, and pieces of your notes: look through it before you share it."
             className="p-1 rounded-md rn-clr-background-light-accent rn-clr-content-accent cursor-pointer"
           >
             Copy log

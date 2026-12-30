@@ -72,6 +72,35 @@ export async function findItemsDocs(plugin: RNPlugin): Promise<PluginRem[]> {
   return [...docs.values()].sort(byAge);
 }
 
+/**
+ * Every rem with the Zotero Item tag, wherever it stands: the papers' pages, asked for in a second way (~50-200 ms for
+ * 1,500). RemNote leaves out of a list any rem whose read failed. Throws when RemNote refuses.
+ */
+export async function papersPages(plugin: RNPlugin): Promise<PluginRem[]> {
+  const powerup = await plugin.powerup.getPowerupByCode(ZOTERO_ITEM_POWERUP);
+  return (await powerup?.taggedRem()) ?? [];
+}
+
+/**
+ * Those of these pages that are in Items, but not directly: in a folder that the user made there, or under another
+ * paper's page (review G-01, 2026-12-30).
+ */
+export async function pagesDeeper(plugin: RNPlugin, itemsDocs: PluginRem[], pages: PluginRem[]): Promise<PluginRem[]> {
+  const inItems = new Map(itemsDocs.map((doc) => [doc._id, true]));
+  const isInItems = async (id: string | null | undefined, deep = 0): Promise<boolean> => {
+    if (!id || deep > 100) return false;
+    const known = inItems.get(id);
+    if (known !== undefined) return known;
+    const is = await isInItems((await plugin.rem.findOne(id))?.parent, deep + 1);
+    inItems.set(id, is);
+    return is;
+  };
+  const out: PluginRem[] = [];
+  for (const page of pages)
+    if (!itemsDocs.some((doc) => doc._id === page.parent) && (await isInItems(page.parent))) out.push(page);
+  return out.sort(byAge);
+}
+
 /** A paper's DOI as its page has it: '' when it has none, null when the property links to a rem RemNote
  *  doesn't give. (Asking again at once is no use: RemNote 1.30.6 looks for a rem on the disk only once, so a
  *  later try finds it only if it has arrived since.) */
@@ -109,6 +138,8 @@ const KEEP_MS = 10 * 60_000;
 /** What each paper's page said. `doi` is null when RemNote has never given it. `readAt` 0: read it again on
  *  the next call. */
 const pages = new Map<string, { key: string; doi: string | null; readAt: number }>();
+/** The papers' pages in folders (`pagesDeeper`), by their ids, and when they were asked for. */
+let deeper: { at: number; ids: string[] } = { at: 0, ids: [] };
 /** The page ＋Add or Convert made for a listed paper, by the DOI the list has: the page's own may differ. */
 const made = new Map<string, string>();
 let reading: Promise<Library> | null = null;
@@ -131,6 +162,7 @@ export function readLibrary(plugin: RNPlugin): Promise<Library> {
 /** Makes the next `readLibrary` read every page again (Debug Citations Bar's Refresh). */
 export function forgetLibrary(): void {
   pages.clear();
+  deeper = { at: 0, ids: [] };
   reading = null;
 }
 
@@ -148,6 +180,12 @@ async function read(plugin: RNPlugin): Promise<Library> {
     if (!docs.length) return library;
     listed = (await Promise.all(docs.map((doc) => doc.getChildrenRem()))).flat().sort(byAge);
     library.items = docs[0];
+    // Those in a folder come after them all: a page directly in Items is the one that a sync goes by.
+    if (deeper.at < Date.now() - KEEP_MS) {
+      const inside = await papersPages(plugin).then((all) => pagesDeeper(plugin, docs, all)).catch(() => []);
+      deeper = { at: Date.now(), ids: inside.map((page) => page._id) };
+    }
+    if (deeper.ids.length) listed.push(...((await plugin.rem.findMany(deeper.ids)) ?? []).filter((page) => page && !docs.some((doc) => doc._id === page.parent)));
   } catch {
     return library;
   }

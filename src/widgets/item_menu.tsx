@@ -26,7 +26,7 @@
  *  - **Citations bar lists** — search/scope/sort, pagination, and the per-row **＋ Add** (Citoid →
  *    Zotero write → RemNote create) + bulk add are all wired (see "The citations bar").
  *  - **Bounded for very widely cited papers** (R-047, 2026-11-25): the lookup gives each source 45 s and
- *    fills in details, scite tallies and metrics for at most 1,000 works; a Citations list cut short
+ *    fills in details, scite tallies and metrics for at most 1,000 citing works (and all references and related works); a Citations list cut short
  *    reads "1,523 of 226,173" on its tab, with the reason above the list.
  */
 import { renderWidget, usePlugin, useTrackerPlugin, WidgetLocation } from '@remnote/plugin-sdk';
@@ -453,8 +453,8 @@ function RelatedRow({
   remId: string;
   selected: boolean;
   adding: boolean;
-  /** Why it was not added, when ＋Add or Bulk add just failed. */
-  notAdded?: string;
+  /** Why it was not added, when ＋Add or Bulk add just failed; or, once `added`, that it wasn't filed as asked. */
+  notAdded?: { text: string; added: boolean };
   addable: boolean;
   pickerOpen: boolean;
   collections: CollOption[] | null;
@@ -693,8 +693,8 @@ function RelatedRow({
               </span>
             </div>
           )}
-          {notAdded && !inLib && (
-            <div style={{ marginTop: 2, color: 'var(--rn-clr-content-negative, #dc2626)' }}>{notAdded}</div>
+          {notAdded && (notAdded.added || !inLib) && (
+            <div style={{ marginTop: 2, color: 'var(--rn-clr-content-negative, #dc2626)' }}>{notAdded.text}</div>
           )}
           {pickerOpen && (
             <CollectionPicker
@@ -1014,7 +1014,7 @@ function ItemMenu() {
   const [adding, setAdding] = useState<Set<string>>(new Set());
   // Why a row's paper was not added, by rowKey. Shown in the row as well as in the toast: RemNote shows one
   // toast per plugin every ten seconds and drops the others.
-  const [notAdded, setNotAdded] = useState<Map<string, string>>(new Map());
+  const [notAdded, setNotAdded] = useState<Map<string, { text: string; added: boolean }>>(new Map());
   const [bulkBusy, setBulkBusy] = useState(false);
   // Collection picker: which Add button's picker is open (a rowKey, or 'bulk'); + the cached
   // full-path collection list (library-wide, loaded once).
@@ -1098,7 +1098,8 @@ function ItemMenu() {
   // Everything's 🔄 Another swaps the paper in its queue, and no URL change follows, so the menu went on
   // showing (and syncing) the paper before (R-070). So ask, and read the page again when it is another one.
   const pageId = tracked?.documentId ?? '';
-  useEffect(() => setSyncSaid(null), [pageId]);
+  // (What was said about the page that is there now stays.)
+  useEffect(() => setSyncSaid((s) => (s?.page === pageId ? s : null)), [pageId]);
   const pageNow = async (): Promise<string> =>
     (await plugin.widget.getWidgetContext<WidgetLocation.DocumentBelowTitle>().catch(() => undefined))?.documentId ?? '';
   useEffect(() => {
@@ -1114,6 +1115,11 @@ function ItemMenu() {
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageId, plugin]);
+  // What is said about a page goes into a toast, and stays under its buttons: RemNote drops a toast that follows another too soon.
+  const sayOn = async (page: string, text: string, bad: boolean, toast = true): Promise<void> => {
+    setSyncSaid({ page, text, bad });
+    if (toast) await plugin.app.toast(text);
+  };
   // Before anything is written for the paper shown: is it still the one on the page? Not asked before SWAP_LAG_MS
   // after the click, since RemNote goes on naming the page before for a while; one it doesn't name doesn't count
   // (review F22).
@@ -1126,10 +1132,12 @@ function ItemMenu() {
     }
     if (now === pageId) return true;
     if (now) setPageTick((t) => t + 1);
-    await plugin.app.toast(
+    await sayOn(
+      now || pageId,
       now
         ? 'Another paper took this place, so nothing was done. Press again once the menu shows it.'
-        : "RemNote didn't say which page this is just now, so nothing was done. Try again in a moment."
+        : "RemNote didn't say which page this is just now, so nothing was done. Try again in a moment.",
+      true
     );
     return false;
   };
@@ -1538,10 +1546,7 @@ function ItemMenu() {
   // Zotero key. Errors (missing key, 404, version conflict, bad creds) are surfaced as toasts, and under the buttons.
   const onSync = async (): Promise<void> => {
     if (syncing) return;
-    const say = async (text: string, bad: boolean, toast = true): Promise<void> => {
-      setSyncSaid({ page: data.documentId, text, bad });
-      if (toast) await plugin.app.toast(text);
-    };
+    const say = (text: string, bad: boolean, toast?: boolean): Promise<void> => sayOn(data.documentId, text, bad, toast);
     setSyncSaid(null);
     if (!data.zoteroKey) {
       await say("This item has no Zotero key — can't sync it.", true);
@@ -1620,17 +1625,19 @@ function ItemMenu() {
   const addOne = async (
     paper: RelatedPaper,
     getFiling: () => Promise<Filing>,
-    getCtx: () => Promise<SyncContext> = () => buildSyncContext(plugin)
+    getCtx: () => Promise<SyncContext> = () => buildSyncContext(plugin),
+    picked = false
   ): Promise<{ ok: boolean; had?: boolean; message: string } | null> => {
     const k = rowKey(paper);
     // Synchronous re-entrancy guard (closes the double-click / Add-then-Bulk window before any await).
     if (addingRef.current.has(k)) return null;
     addingRef.current.add(k);
     setAdding((s) => new Set(s).add(k));
-    const sayWhy = (why?: string): void =>
+    // On the row: why it was not added, or what is left to do about a paper that was.
+    const sayWhy = (text = '', added = false): void =>
       setNotAdded((m) => {
         const n = new Map(m);
-        if (why) n.set(k, why);
+        if (text) n.set(k, { text, added });
         else n.delete(k);
         return n;
       });
@@ -1649,7 +1656,10 @@ function ItemMenu() {
         });
       }
       const had = res.outcome === 'existing-doc';
-      return { ok: res.ok, had, message: res.message + (res.ok && !had ? filing.note : '') };
+      // Not filed as asked: that is no failure, but the row keeps it, since the toast may be dropped (review G-10).
+      const unfiled = !res.ok ? '' : had ? (picked ? 'It was not filed in the collection you picked.' : '') : res.notFiled || filing.note.trim();
+      if (unfiled) sayWhy(unfiled, true);
+      return { ok: res.ok, had, message: [res.message, unfiled].filter(Boolean).join(' ') };
     } catch (err) {
       // addRelatedItem returns {ok:false} for normal failures. What throws: missing credentials (already
       // toasted by a lower layer), or a plugin that needs a reload.
@@ -1706,7 +1716,7 @@ function ItemMenu() {
       const failures: string[] = [];
       // Sequential — be polite to Citoid/Zotero and give per-row ✓/Adding… feedback.
       for (const paper of targets) {
-        const res = await addOne(paper, async () => ({ keys: host.keys, note: '' }), () => (ctx ??= buildSyncContext(plugin)));
+        const res = await addOne(paper, async () => host, () => (ctx ??= buildSyncContext(plugin)), !!collectionKeys?.length);
         if (!res) continue; // its own ＋Add is at work on it
         if (res.had) had += 1;
         else if (res.ok) ok += 1;
@@ -1760,9 +1770,8 @@ function ItemMenu() {
     }
     const paper = baseList.find((p) => rowKey(p) === target);
     if (!paper) return;
-    const res = await addOne(paper, async () => ((await stillHere(Date.now())) ? { keys: collectionKeys, note: '' } : null));
-    const note = res?.had && collectionKey ? ' It was not filed in the collection you picked.' : '';
-    if (res?.message) await plugin.app.toast(res.message + note);
+    const res = await addOne(paper, async () => ((await stillHere(Date.now())) ? { keys: collectionKeys, note: '' } : null), undefined, !!collectionKey);
+    if (res?.message) await plugin.app.toast(res.message);
   };
 
   // scite tally for the focus paper (the header pill) — undefined while loading / no scite record.

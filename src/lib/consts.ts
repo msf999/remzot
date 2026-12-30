@@ -82,7 +82,7 @@ export const DEFAULT_STATUS = 'In Progress';
 /**
  * The fields update detection may write. The Zotero-derived ones are compared and overwritten;
  * Tags and Rating are never touched. `name` is special: it's the document's TITLE (reconciled to the
- * Zotero citekey/displayName), not a powerup slot — it's written via `rem.setText`, not
+ * real Zotero citation key), not a powerup slot — it's written via `rem.setText`, not
  * `writeItemSlots`. `status` is special too: it is only ever FILLED with DEFAULT_STATUS when it is
  * empty, never compared or overwritten — a Status the user set is theirs (R-006). All others are slots.
  */

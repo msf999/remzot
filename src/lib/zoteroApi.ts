@@ -481,7 +481,7 @@ export async function fetchTopItems(
   const apiKey = (await plugin.settings.getSetting<string>(SETTINGS.apiKey))?.trim();
 
   log?.section('Connect to Zotero');
-  log?.log('fetch', `User ID setting: ${userId ? userId : '(missing)'}`);
+  log?.log('fetch', `User ID setting: ${userId ? 'present' : '(missing)'}`);
   // Never log the key itself — only whether it's set and how long it is.
   log?.log('fetch', `API Key setting: ${apiKey ? `present (${apiKey.length} chars)` : '(missing)'}`);
 
@@ -591,6 +591,23 @@ export async function fetchCollections(
   }));
   log?.log('fetch', `Fetched ${out.length} collection(s).`);
   return out;
+}
+
+/**
+ * Whether the key in the settings may see the user's notes; undefined when Zotero doesn't say. A key without that right of
+ * its own ("Allow notes access") gets its lists without the notes, and without a word (zotero/dataserver,
+ * model/Items.inc.php, read 2026-12-30). So every sync would take it that no paper has a note, and make another one (review S-04).
+ */
+export async function mayReadNotes(plugin: RNPlugin, log?: SyncLog, signal?: AbortSignal): Promise<boolean | undefined> {
+  try {
+    const { headers } = await readZoteroCreds(plugin, log);
+    const res = await zoteroFetch(`${ZOTERO_API_BASE}/keys/current`, { headers, signal });
+    const user = res.ok ? ((await res.json()) as { access?: { user?: { notes?: boolean } } }).access?.user : undefined;
+    return user ? !!user.notes : undefined;
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    return undefined;
+  }
 }
 
 /** The key of every paper in Zotero now, its trash left out: one answer. Throws if it doesn't come. */
@@ -1322,7 +1339,13 @@ export async function pushItemCollections(
 export interface MetaContext {
   /** itemType → human label. */
   typeLabel: (itemType: string) => string;
+  /** The keys of the collections that are in Zotero's trash, or in one that is. */
+  trashed?: ReadonlySet<string>;
 }
+
+/** The collections a paper is in, but for those in Zotero's trash. */
+export const collectionsOf = (item: Pick<ZoteroItem, 'data'>, ctx: Pick<MetaContext, 'trashed'>): string[] =>
+  (item.data?.collections ?? []).filter((key) => !ctx.trashed?.has(key));
 
 /** One creator, reduced to the display name + role ('' for plain authors). */
 export interface NormalizedAuthor {
@@ -1475,7 +1498,7 @@ export function extractMetadata(item: ZoteroItem, ctx: MetaContext): NormalizedM
     doi,
     dateParts: parseDateParts(item.meta?.parsedDate, data.date),
     dateAdded: (data.dateAdded ?? '').trim(),
-    collectionKeys: data.collections ?? [],
+    collectionKeys: collectionsOf(item, ctx),
     abstract: (data.abstractNote ?? '').trim(),
   };
 }

@@ -321,6 +321,8 @@ export interface PaperOutcome {
    *  both already (found by Zotero key) / failed. */
   how: 'library' | 'created' | 'adopted' | 'existing-doc' | 'failed';
   message: string;
+  /** Added, but not to the collection picked, and why. */
+  notFiled?: string;
 }
 
 export interface ConvertResult {
@@ -431,7 +433,7 @@ export async function convertCitations(
         );
         outcome =
           res.ok && res.remId
-            ? { refIndex, ok: true, remId: res.remId, how: res.outcome ?? 'created', message: res.message }
+            ? { refIndex, ok: true, remId: res.remId, how: res.outcome ?? 'created', message: [res.message, res.notFiled].filter(Boolean).join(' '), notFiled: res.notFiled }
             : { refIndex, ok: false, how: 'failed', message: res.message };
         if (outcome.ok && outcome.remId) added.push({ doi: paper.doi, remId: outcome.remId });
       } catch (err) {

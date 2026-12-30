@@ -35,25 +35,29 @@ each item into a hub for its references, citations, and related papers.
   (`Zotero/Types`, `/Authors`, `/Publications`, …) so you can click through and see everything
   filed under each.
 - **Collections mirrored** as Remnote's own nested tree, with each item filed under its full
-  collection path.
+  collection path. (Those in Zotero's trash are left out.)
 - **The abstract** is written into the document body on creation.
 - **Per-field update detection:** a preview shows exactly which fields changed (`old → new`),
   so you sync only what you choose.
-- **Adopt existing docs:** a keyless doc whose name already matches a Zotero citation key (e.g.
-  one made by Supercharged citation picker) is *adopted* in place — its references and children are kept.
+- **Adopt existing docs:** a document in `Zotero / Items` without a Zotero key, named by the citation key of an
+  item that has no document yet (e.g. one made by Supercharged citation picker), is *adopted* in place — its
+  references and children are kept.
+- **One place for them:** keep an item's document directly in `Zotero / Items`. One that you put into a folder
+  there is left as it is, and isn't synced; one that you move elsewhere isn't found, and its item gets a new one.
 
 ### Write-back (Remnote → Zotero)
 **Tags.** At every sync, Remzot compares the **Status**, **Rating** and **Tags** of every item with the item's tags
 in Zotero. Each item that differs gets a row under *Push to Zotero* that says which tags it adds and removes; applying it
-makes Zotero's tags the same as Remnote's. The page's own *Sync* does that at once, for its item. An **empty** Status is
+makes Zotero's tags the same as Remnote's. The page's own *Sync* does that at once, for its item, and says which tags it
+took away. An **empty** Status is
 filled with *In Progress*, and that tag is added to the item's tags in Zotero: at once for a document it creates or
 adopts, else through a row in the preview.
 
 > [!WARNING]
 > **For tags, Remnote is the source of truth.** A tag that only Zotero has is offered for removal, ticked, even one
 > that came with the item. To keep it, add it to the item in Remnote: a row you only untick comes back at the next sync.
-> When 50 items or more would lose tags and get none from Remnote, every row that removes a tag or fills an empty Status
-> starts unticked, in case Remnote hasn't loaded them yet.
+> When very many items (50, or most of a small library) would lose tags and get none from Remnote, every row that removes
+> a tag or fills an empty Status starts unticked, in case Remnote hasn't loaded them yet.
 
 > [!TIP]
 > Zotero gives the items you save the publisher's keywords as tags, so each new item would get such a row. To stop that,
@@ -66,7 +70,10 @@ edits yet would offer the older tags. The next sync from a computer that has the
 **Notes.** What you write in an item's document is copied to Zotero as **one child note** of that item, as close to 1:1
 as a Zotero note can be: the whole outline with its headings, numbers, to-dos, quotes, code, dividers and gaps,
 formulas (`\ce{…}` included), pictures in their size, links, tags and colours, flashcards with their arrows and hints,
-what a portal shows, and the pages inside the document. The document's properties stay out, since Zotero has them itself.
+what a portal shows, and the pages inside the document. At its end, under *Referenced by*, stands the text of every bullet
+elsewhere in Remnote that links to the item. The document's properties stay out, since Zotero has them itself, and so do
+the rows that Incremental Everything puts under a bullet (*Next Rep Date*, *Priority* and the like): a review changes no
+note. A bullet that you marked private in Remnote reads *🔒 Private*, as do the bullets under it and every link to one of them.
 What can't be the same: Zotero folds nothing and numbers every level 1, 2, 3, and Remnote doesn't tell plugins which
 choice of a multiple-choice card is the right one, nor what a theme or custom CSS changes.
 
@@ -77,7 +84,9 @@ and *Sync* on the item's page replaces it when you press it twice, the second ti
 same goes for a note with a picture that you only opened in Zotero, since Zotero saves it then (and drops the links of
 its pictures). For such notes a change of the look alone is no longer offered. To keep a note as your own, delete its
 last line, `remzot:…`; the document then gets a new one. When nothing of yours is left in a document, the sync offers
-to move its note to Zotero's trash (unticked). A note whose document links to a bullet Remnote can't find is held back,
+to move its note to Zotero's trash (unticked). And when an item's note was written from a document that is gone, because
+you deleted it or merged two items in Zotero, that note may be the last copy of what was in it: its row starts unticked
+and says how many lines it holds, and *Sync* asks first. A note whose document links to a bullet Remnote can't find is held back,
 and the Log says where that link is: mend it or take it out, or press *Sync* twice on the item's page to send the rest of
 the note as it reads.
 
@@ -93,11 +102,20 @@ The **Remzot: Open Zotero Sync** popup never changes anything until you say so. 
 collapsible, selectable categories — *Will rename* and *Will fold duplicate lookup rems* (its own lookup
 documents), *Will create*, *Will update*, *Will match (adopt)*, *Push to Zotero*, *Push notes to Zotero*, *Move
 notes to the Zotero trash*, *Will delete*, *Delete unused authors, journals, dates…*, and read-only *Already on
-Remnote* — with a live fetch progress bar and a completion summary. When a fetch looks empty or truncated, deletions
-are left out. When most of your papers are missing from the library, or the User ID in the settings is another one than
-before, whatever would be created, matched or deleted starts unticked, with the reason. So does a page under *Will
-delete* that something else links to, has as a tag or shows in a portal, such as a text that cites it: its row says
-where, and how to keep the page. The on-page **Sync** and **Add** below act at once, without a preview.
+Remnote* — with a live fetch progress bar and a completion summary.
+
+> [!WARNING]
+> ***Will delete* takes what you wrote along.** It lists the document of an item that is no longer in your Zotero library
+> (its trash is enough, and so is merging it into another item there), an item's second document, and any other document in
+> `Zotero / Items` without a Zotero key, such as a page you made there yourself. Only a document with nothing on it, that
+> nothing links to, starts ticked. The row of any other says how many bullets are on it, and what keeps it. What Remzot
+> deletes goes to Remnote's Trash, a large document in pieces.
+
+When a fetch looks empty or truncated, deletions are left out (but for an item's second document). When most of your
+papers are missing from the library, or the User ID in the settings is another one than before, whatever would be
+created, matched or deleted starts unticked, with the reason. So does a page under *Will delete* that has bullets on it,
+or that something else links to, has as a tag or shows in a portal, such as a text that cites it: its row says how many
+and where, and how to keep the page. The on-page **Sync** and **Add** below act at once, without a preview.
 
 *Delete unused authors, journals, dates…* lists what is left over in Remzot's own documents: the old spelling of a name
 you corrected in Zotero, a journal, type or day that no item has any more, a collection you renamed. A bullet is listed
@@ -138,8 +156,9 @@ Highlights and notes copied from a paper keep its citation numbers — *"as repo
 Put the cursor in such a rem (or select several, or open the paper) and run **Remzot: Convert Inline
 Citations** (quick code `zcite`). Remzot finds every `[2]`, `[2,3]`, `[34–37]` and `[3]–[5]` in that rem
 and everything under it, matches each number to the paper's reference list (from Crossref), and shows
-the matches in a popup: change any of them in its dropdown, or untick one that isn't a citation (a
-crystal direction like `[110]` starts unticked). **Convert** then writes each group as
+the matches in a popup: change any of them in its dropdown, or untick one that isn't a citation. (A
+crystal direction like `[110]` starts unticked when a word such as *direction* or *plane* follows it, or when it
+begins with a zero; look at the others.) **Convert** then writes each group as
 `\cite{‹citekey›, ‹citekey›}`, every citekey a link to that paper's document — the form Rem2Tex turns
 into LaTeX. A cited paper missing from your library is added on the way: to Zotero by its DOI, and to
 Remnote under `Zotero/Items` (and to Incremental Everything if *Make new items Incremental* is on).
@@ -181,8 +200,8 @@ properties at the top of the document:
 | **Type** | → reference into `Zotero/Types` |
 | **Authors** | one or more → references into `Zotero/Authors` |
 | **Publication** | → reference into `Zotero/Publications` |
-| **Link(s)** | the item's URL, as a clickable link |
-| **DOI** | a clickable `doi.org/<doi>` link (displays the bare DOI) |
+| **Link(s)** | the item's URL, as a clickable link (as plain text when it isn't an address of the web) |
+| **DOI** | a clickable `doi.org/<doi>` link (displays the bare DOI). Remnote keeps one page for each web address: if you had one for this DOI already, it gets the DOI for its name |
 | **Date** | the publication date as a nested **year-month-day** reference path into `Zotero/Dates Published` (e.g. ‹2026›-‹07›-‹01›) — click any part to find everything from that year/month/day |
 | **Date Added** | the day the item was added to Zotero, by your computer's clock, as the same kind of path into `Zotero/Dates Added` |
 | **Tags** | _yours to edit_ — multi-select, pushed back to Zotero |
@@ -243,22 +262,51 @@ Remzot talks to Zotero through its Web API, so it needs your **User ID** and a p
 2. **User ID** — copy the number shown under *"Your userID for use in API calls."*
 3. **API key** — click **Create new private key**, name it (e.g. `Remzot`), and grant access:
    - **Allow library access** (read) — required.
+   - **Allow notes access** — needed for your notes. Zotero doesn't say when a key lacks it: it only leaves the notes
+     out of its answers. So Remzot asks, and leaves notes alone without it.
    - **Allow write access** — needed for everything Remzot writes to Zotero: tags, its own notes, and the
      papers you add (see *Write-back* above). A read-only key still works for plain one-way import.
+   - Leave the permissions for groups at *None*: Remzot never touches a group library.
    - Save, then **copy the key immediately** — Zotero only shows it once.
 4. In Remnote, open the plugin's settings (**Settings → Plugins → Remzot**, or the **Build** tab
    while developing from localhost) and paste your **User ID** and **API Key**.
 5. **Type `/` anywhere** and run the **Remzot: Open Zotero Sync** command (or use the quick code `zot`) to open
    the sync popup → **Get from Zotero** to preview, then **Apply** the changes you tick.
 
-> Remzot syncs your **personal** (user) library only — group libraries aren't supported yet.
+> Remzot syncs your **personal** (user) library only, not group libraries.
+
+## Data privacy
+
+Remzot has no server of its own and collects nothing. Your browser, or the Remnote app, talks to these services directly:
+
+| Service | What it gets | When |
+| --- | --- | --- |
+| **Zotero** (`api.zotero.org`) | your API key; the tags, notes and papers that Remzot writes; a few words of a title when it looks for a paper | a sync, *Sync*, *Add*, *Convert Inline Citations*, *Debug Citations Bar* |
+| **Crossref, Semantic Scholar, OpenCitations, scite** | the item's DOI, and those of the papers in its lists | when you open an item's page that has a DOI; *Convert Inline Citations*; *Debug Citations Bar* |
+| **OpenAlex** | the same, and **the DOIs of your whole library**: about once a month, and each new one, to tell which of the listed papers are related to yours. With an OpenAlex key in the settings they arrive under that key | the same |
+| **Wikipedia** (its Citoid service) | the DOI of a paper you add | *Add*, *Bulk add*, *Convert Inline Citations* |
+
+The other sites in the menu (Google Scholar, Connected Papers, …) get an item's DOI or title only when you click their icon.
+None of these services but Zotero gets your notes or tags.
+
+- **Your keys** are kept in the plugin's settings, which Remnote stores as plain text and syncs between your computers.
+  Remzot sends each key to its own service only.
+- **Your notes in Zotero** can be read by whoever can read your library there: apps with a key of yours that may see notes, the
+  members of a group you drag an item into together with its notes, and everybody, if you publish your library with its notes. They hold the text of
+  bullets elsewhere that link to the item (*Referenced by*), links that contain your knowledge base's id, and the
+  addresses of your pictures in Remnote's file store, which open for anyone who has them.
+- **The Log** that the popups can copy holds names of papers and pages, tags, and the beginnings of some notes. Look
+  through it before you put it anywhere public.
+- **Permissions:** Remzot asks to read, create and modify everywhere in Remnote. It reads which bullets link to an
+  item, and what your notes link to; outside `Zotero` it writes the pages for links and DOIs, which Remnote keeps elsewhere, the citations
+  that *Convert Inline Citations* turns into links, and links to a duplicate that it folds. It may delete only under `Zotero`.
 
 ## Settings
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | **Zotero User ID** | — | Your numeric Zotero userID, from [zotero.org/settings/keys](https://www.zotero.org/settings/keys). Selects which personal library to sync. **Required.** |
-| **Zotero API Key** | — | The private key Remzot uses to read — and, with write access, modify — your Zotero library. Create it at [zotero.org/settings/keys](https://www.zotero.org/settings/keys). **Required.** Use a **read + write** key for writing back tags and notes and for *Add to Zotero*; a read-only key limits Remzot to one-way import. |
+| **Zotero API Key** | — | The private key Remzot uses to read — and, with write access, modify — your Zotero library. Create it at [zotero.org/settings/keys](https://www.zotero.org/settings/keys). **Required.** Allow **library, notes and write** access for writing back tags and notes and for *Add to Zotero*; a read-only key limits Remzot to one-way import. |
 | **Zotero Username** | _(optional)_ | Your `zotero.org/<username>` slug. Powers the on-page menu's **Zotero Web** link only — Zotero's web library doesn't resolve numeric-ID URLs, so without this that one link won't work. Everything else syncs fine without it. |
 | **OpenAlex API Key** | _(optional)_ | Without a key, OpenAlex gives everyone on your network's IP address one shared free daily budget; when it runs out, the citations bar loses OpenAlex's part (citing and related works, citation counts, journal values). A free key, made at [openalex.org/settings/api](https://openalex.org/settings/api), has a daily budget of its own. Remzot sends it with every OpenAlex request, and to no other site. The browser's developer tools show it in those requests' addresses, so don't paste their output anywhere public. |
 | **Make new items Incremental** | Off | When **on**, every document Remzot *creates* (by a sync, the on-page **Add** or **Convert Inline Citations**) or *adopts* (an existing document named by the item's citation key) is also made an [Incremental Everything](https://github.com/bjsi/incremental-everything) rem, due today. It takes the priority of the `Items` or `Zotero` folder when that folder is Incremental itself, else 10. Where your Incremental Everything has *First Added* and *Rotation* properties (a fork adds them), they are set to today and to that folder's Rotation, else *Default*. Documents already Incremental, and documents you dismissed in Incremental Everything, are left as they are. They show in Incremental Everything's queue once it reads its list of Incremental rems again: when RemNote is next opened or reloaded, or at once after its **Refresh IncRem Cache** command. Needs Incremental Everything installed and running (otherwise silently skipped). |

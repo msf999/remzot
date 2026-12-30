@@ -6,7 +6,7 @@ import {
   computeSyncPlan,
   registeredPowerup,
   type EntryGroup,
-  type DeleteReason,
+  type DeleteEntry,
   type SyncContext,
   type SyncPlan,
 } from '../lib/sync';
@@ -14,18 +14,23 @@ import { fetchTopItems, isAbortError } from '../lib/zoteroApi';
 import { fieldLabel, HIERARCHY, STORAGE } from '../lib/consts';
 import { SyncLog } from '../lib/log';
 
-const deleteReasonLabel = (reason: DeleteReason): string =>
-  reason === 'no-key'
-    ? 'no Zotero key'
-    : reason === 'duplicate-key'
+const deleteReason = (e: DeleteEntry): string =>
+  e.reason === 'duplicate-key'
     ? 'duplicate of another synced item'
-    : 'removed from Zotero';
+    : e.reason === 'missing-from-zotero'
+    ? 'removed from Zotero'
+    : `no Zotero key${e.twin ? ', and its paper has a page already' : ''}`;
 
-/** What keeps a page that something links to, beside leaving it unticked (R-074). */
-const howToKeep: Partial<Record<DeleteReason, string>> = {
-  'no-key': "to keep it, rename it to its paper's citation key, or merge it into the paper's page if there is one",
-  'duplicate-key': "to keep the links, merge it into the paper's other page",
-};
+/** What keeps a page that has something on it, or that something links to, beside leaving it unticked (R-074). */
+const howToKeep = (e: DeleteEntry): string =>
+  e.reason === 'missing-from-zotero'
+    ? "to keep it, take its paper out of Zotero's trash, or move the page out of Items"
+    : e.reason === 'duplicate-key' || e.twin
+    ? "to keep what is on it, and links to it, merge it into the paper's other page"
+    : "to keep it, rename it to its paper's citation key, or move it out of Items";
+
+const bullets = (n: number): string => `${n} bullet${n === 1 ? '' : 's'}`;
+const lines = (n: number): string => `${n} line${n === 1 ? '' : 's'}`;
 
 /** The row that holds a lookup document's unused bullets. */
 const unusedGroup = (docName: string): string => `grp:unused:${docName}`;
@@ -272,8 +277,12 @@ export const ZoteroSync = () => {
               e.formatOnly
                 ? 'update Zotero note — format only, the text of the page is unchanged'
                 : `${e.noteKey ? 'update' : 'create'} Zotero note`
-            } — ${e.lineCount} line${e.lineCount === 1 ? '' : 's'}${
+            } — ${lines(e.lineCount)}${
               e.resaved ? '; opened or edited in Zotero since: what you wrote there would be replaced' : ''
+            }${
+              e.strayed !== undefined
+                ? `; the note there was written from another page, which RemNote doesn't have: its ${lines(e.strayed)} would be replaced`
+                : ''
             }`,
           })),
         },
@@ -285,8 +294,13 @@ export const ZoteroSync = () => {
           rows: plan.toTrashNotes.map((e) => ({
             id: e.id,
             name: e.name || '(untitled)',
+            // (The page may have lost what the note still has: review S-13.)
             detail: `${
-              e.reason === 'empty' ? 'no notes of yours in RemNote' : 'only the abstract, which Zotero already has'
+              e.lines
+                ? `the page has ${e.reason === 'empty' ? 'nothing on it' : 'only the abstract'}, but this note holds ${lines(e.lines)} more`
+                : e.reason === 'empty'
+                ? 'no notes of yours in RemNote'
+                : 'only the abstract, which Zotero already has'
             }${e.resaved ? '; opened or edited in Zotero since' : ''} — the note reads: ${e.preview}`,
           })),
         },
@@ -297,10 +311,13 @@ export const ZoteroSync = () => {
           rows: plan.toDelete.map((e) => ({
             id: e.id,
             name: e.name || '(untitled)',
-            // Why it goes; and when something links to it, why it starts unticked, and what to do (mo, 2026-12-29).
+            // Why it goes, and why it starts unticked, if it does: something is on it (review S-06; mo, 2026-12-30), or something
+            // links to it (mo, 2026-12-29). Then also what to do.
             detail: [
-              deleteReasonLabel(e.reason),
-              ...(e.linked ? [`starts unticked: ${e.linked}`, howToKeep[e.reason]] : []),
+              deleteReason(e),
+              e.holds ? `starts unticked: ${bullets(e.holds)} on it, which would go with it` : 'nothing on it',
+              e.linked && `${e.holds ? '' : 'starts unticked: '}${e.linked}`,
+              (e.linked || e.holds) && howToKeep(e),
             ]
               .filter(Boolean)
               .join(' · '),
@@ -371,7 +388,7 @@ export const ZoteroSync = () => {
       let reportedTotal = 0;
       const items = await fetchTopItems(plugin, log, (fetched, total) => {
         // The count is shown next to the progress bar, so keep the status text plain.
-        if (total > 0) reportedTotal = total; // Zotero's Total-Results — used for the partial-fetch guard
+        if (total > 0) reportedTotal = total; // the last one: how many papers Zotero has (not its Total-Results, which counts loose notes and files, too)
         setProgress(total > 0 ? { completed: fetched, total } : null);
         setStatus('Fetching items from Zotero…');
       }, ac.signal);
@@ -391,15 +408,19 @@ export const ZoteroSync = () => {
         ),
         // Unticked when they may follow from the wrong library, or from pages RemNote didn't give (review F3, F6).
         ...(newPlan.suspect ? [] : [...newPlan.toCreate, ...newPlan.toMatch]).map((e) => e.id),
-        // Nor is a page ticked that something links to (R-074).
-        ...newPlan.toDelete.filter((e) => (!newPlan.suspect || e.reason === 'duplicate-key') && !e.linked).map((e) => e.id),
+        // Nor is a page ticked that something links to (R-074), or that has something on it (mo, 2026-12-30).
+        ...newPlan.toDelete.filter((e) => (!newPlan.suspect || e.reason === 'duplicate-key') && !e.linked && !e.holds).map((e) => e.id),
         // So are a suspicious run's tag pushes: many papers' properties didn't come back (R-064 review), or very many
         // would lose tags and get none, and then each that takes a tag away.
         ...(newPlan.tagPushesSuspect ? [] : newPlan.toPushTags.filter((e) => !newPlan.tagLossSuspect || !e.removes.length)).map((e) => e.id),
         // A suspicious run's note pushes start unticked (R-034): applying them could overwrite
         // hundreds of Zotero notes with versions missing lines. New ones also do while Zotero keeps back a note that
         // may be one of them (FX-07), and so does each that would replace a note the user may have edited in Zotero (R-083).
-        ...(newPlan.notesSuspect ? [] : newPlan.toPushNotes.filter((e) => (e.noteKey || !newPlan.notesMissing) && !e.resaved)).map((e) => e.id),
+        // …or one that was written from a page RemNote doesn't have any more (review S-02).
+        ...(newPlan.notesSuspect
+          ? []
+          : newPlan.toPushNotes.filter((e) => (e.noteKey || !newPlan.notesMissing) && !e.resaved && e.strayed === undefined)
+        ).map((e) => e.id),
       ];
       setSelected(new Set(allIds));
       setPlan(newPlan);
@@ -419,6 +440,15 @@ export const ZoteroSync = () => {
       const linked = newPlan.toDelete.filter((e) => e.linked).length;
       if (linked) {
         parts.push(`${linked} page(s) under Will delete start unticked, since something elsewhere links to them or shows them: each row says where.`);
+      }
+      const holding = newPlan.toDelete.filter((e) => e.holds).length;
+      if (holding) {
+        parts.push(`${holding} page(s) under Will delete start unticked, since they have bullets on them, which would go with them: each row says how many, and what keeps them.`);
+      }
+      if (newPlan.pagesInside) {
+        parts.push(
+          `${newPlan.pagesInside} paper(s) have their page inside another one under Zotero › Items, such as a folder: it was left as it is, and not synced. The Log names them; move them directly under Items to have them synced.`
+        );
       }
       for (const r of newPlan.toRenameDocs) parts.push(`The document "${r.from}" will be renamed "${r.to}".`);
       const dateAddedOnly = newPlan.toUpdate.filter((e) =>
@@ -441,9 +471,18 @@ export const ZoteroSync = () => {
           `Left unticked: ${resaved} note push(es) that would replace a note opened or edited in Zotero since Remzot wrote it. Tick those in which you wrote nothing of your own.`
         );
       }
-      if (newPlan.toTrashNotes.length) {
+      const strayed = newPlan.toPushNotes.filter((e) => e.strayed !== undefined).length;
+      if (strayed) {
         parts.push(
-          `${newPlan.toTrashNotes.length} Zotero note(s) Remzot wrote have nothing of yours left in RemNote — offered for the Zotero trash, unticked; tick the ones to remove.`
+          `Left unticked: ${strayed} note push(es) that would replace a note written from another page, which RemNote doesn't have any more. Such a note may be the last copy of what was on that page: look at it in Zotero before you tick it.`
+        );
+      }
+      if (newPlan.toTrashNotes.length) {
+        const more = newPlan.toTrashNotes.filter((e) => e.lines).length;
+        parts.push(
+          `${newPlan.toTrashNotes.length} Zotero note(s) Remzot wrote have nothing of yours left in RemNote — offered for the Zotero trash, unticked; tick the ones to remove.${
+            more ? ` But ${more} of them hold(s) lines that are on no page any more: each row says how many.` : ''
+          }`
         );
       }
       if (newPlan.emptyLibrarySkippedDeletes) {
@@ -463,7 +502,7 @@ export const ZoteroSync = () => {
       }
       if (newPlan.duplicatesLeft) {
         parts.push(
-          `${newPlan.duplicatesLeft} duplicate lookup rem(s) not offered for folding, since the second one has a back or tags of its own; the Log names them.`
+          `${newPlan.duplicatesLeft} duplicate lookup rem(s) not offered for folding, since the second one has a back or tags of its own, or is used as a tag or in a portal; the Log names them.`
         );
       }
       if (newPlan.collectionsUnknown) {
@@ -494,6 +533,7 @@ export const ZoteroSync = () => {
           `Zotero names ${newPlan.notesMissing} note(s) that it didn't hand over; the Log has their keys. One of them may be the note of a page here, so new notes are left unticked: tick them if you know that it isn't.`
         );
       }
+      if (newPlan.notesBarred) parts.push(`Your notes were neither compared nor sent: ${newPlan.notesBarred}, then click Get from Zotero again.`);
       if (newPlan.notesTooLong) {
         parts.push(
           `${newPlan.notesTooLong} note(s) are longer than the 500,000 characters Zotero takes, so they can't be pushed; the Log lists them.`
@@ -536,8 +576,10 @@ export const ZoteroSync = () => {
         !newPlan.looksUntold &&
         !newPlan.notesTooLong &&
         !newPlan.notesMissing &&
+        !newPlan.notesBarred &&
         !newPlan.collectionsUnknown &&
         !newPlan.leftAlone &&
+        !newPlan.pagesInside &&
         !newPlan.suspect &&
         !newPlan.emptyLibrarySkippedDeletes &&
         !newPlan.partialFetchSkippedDeletes
@@ -693,8 +735,9 @@ export const ZoteroSync = () => {
           <p className="text-sm rn-clr-content-secondary">
             Mirrors your Zotero library into Zotero/Items, matched by Zotero key. Metadata comes
             in as properties; Status, Rating and Tags push back as Zotero tags, and your notes as a
-            Zotero note. Docs with no live key are deleted — those named by a citation key are
-            adopted instead. Tick what you want; nothing changes until you Apply.
+            Zotero note. Pages in Items whose paper is gone from Zotero, or that have no Zotero key,
+            are offered for deletion, with what is on them; one named by the citation key of a paper
+            without a page is adopted instead. Tick what you want; nothing changes until you Apply.
           </p>
         </div>
         <button
@@ -976,7 +1019,7 @@ export const ZoteroSync = () => {
               <button
                 type="button"
                 onClick={handleCopyLog}
-                title="Copy a verbose diagnostic log of this sync run to the clipboard"
+                title="Copy a verbose diagnostic log of this sync run to the clipboard. It holds names of papers and pages, tags, and pieces of your notes: look through it before you share it."
                 aria-label="Copy sync log to clipboard"
                 className="shrink-0 p-1.5 rounded-md rn-clr-background-light-accent rn-clr-content-accent cursor-pointer"
               >

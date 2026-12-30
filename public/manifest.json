@@ -7,12 +7,12 @@
   "version": {
     "major": 0,
     "minor": 10,
-    "patch": 0
+    "patch": 1
   },
   "theme": [],
   "enableOnMobile": false,
   "unlisted": true,
-  "description": "Sync your Zotero library into Remnote — metadata, collections, two-way tag sync, and an on-page menu with references, citations & related papers.",
+  "description": "Sync your Zotero library into Remnote — metadata and collections, your tags and notes written back to Zotero, and an on-page menu with references, citations & related papers.",
   "requestNative": false,
   "requiredScopes": [
     {

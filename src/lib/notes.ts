@@ -5,7 +5,8 @@
  * 2026-12-27): the first line is the citekey, hyperlinked to the page in RemNote; then all of the page in its own
  * outline, each bullet as RemNote draws it, with the pages inside it written out in their places; then what refers to
  * the page, under "Referenced by". See `collectBody`, `richTextToHtml` and `renderHtml`. Left out are the page's
- * properties, which Zotero has itself, and RemNote's hidden References portal (`isSearchPortal`), which is no content.
+ * properties, which Zotero has itself, Incremental Everything's rows wherever they stand, since their dates move with every
+ * review (`Look.incremental`), and RemNote's hidden References portal (`isSearchPortal`), which is no content.
  *
  * CHANGE DETECTION: the note in Zotero is compared with the one that would be written now (`sameLook`), since Zotero's
  * web API gives a note back as it was sent, if it was sent as the server keeps it (`asKept`). Zotero's editor writes a
@@ -95,6 +96,26 @@ export const readNoteMark = (noteHtml: string): NoteMark | null => {
   return mark ? { hash: mark[1].toLowerCase(), pages: titlesIn(inside), resaved: true } : null;
 };
 
+/** The names that HTML writes with an & (those that `escapeHtml` and Zotero's editor write). */
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ' };
+
+/**
+ * What a note of Remzot's says, line by line, as plain text: without its title, its list of "Referenced by", its mark, and
+ * RemNote's hidden References portal, which notes written before 2026-11-05 have (R-031).
+ */
+export const noteLines = (noteHtml: string): string[] => {
+  const html = noteHtml || '';
+  const links = html.lastIndexOf('<h2>Referenced by</h2>');
+  return (links < 0 ? html : html.slice(0, links))
+    .replace(/<\/?(?:p|h\d|ul|ol|li|blockquote|pre|hr|div|table|tbody|thead|tr|td|th)\b[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&(\w+|#39);/g, (whole, name) => ENTITIES[name] ?? whole)
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter((line) => line && line.search(MARK_RE) < 0 && !line.startsWith('🔎 Query/portal:'))
+    .slice(1);
+};
+
 /**
  * FNV-1a over 2x32 bits -> 16 hex chars. Synchronous (crypto.subtle is async and needs a secure
  * context), dependency-free, and collision-safe enough to decide "did this note change".
@@ -122,6 +143,18 @@ export const escapeHtml = (s: string): string =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+
+/** What an address begins with, '' when it names nothing: "https", "javascript" … (A browser skips blanks and control characters in there.) */
+const schemeOf = (url: string): string => /^([a-z][a-z0-9+.-]*):/i.exec(url.replace(/[\u0000-\u0020]+/g, ''))?.[1].toLowerCase() ?? '';
+
+/**
+ * Whether an address is one of the web. It comes from web pages, files and colleagues, so one that runs a script, or that
+ * names a file on this computer, doesn't become a link (review S-10); one without a beginning ("www.…") may.
+ */
+export const isWebAddress = (url: string): boolean => ['', 'http', 'https'].includes(schemeOf(url));
+
+/** In a note, those that open a program harmlessly are links as well. */
+const mayLink = (url: string): boolean => isWebAddress(url) || ['mailto', 'zotero', 'remnote', 'obsidian'].includes(schemeOf(url));
 
 /** RemNote's "Copy link" form: /w/<kb>/<name-slug>-<remId>. The slug is cosmetic; the id resolves. */
 export const remnoteDeepLink = (kbId: string, remId: string, name: string): string => {
@@ -235,7 +268,7 @@ export interface HtmlOptions {
    * How a referenced rem looks: its own highlight, in which RemNote shows a reference to it, and its text when
    * that is more than letters (a picture cut from a PDF, a formula).
    */
-  target?: (remId: string) => Promise<{ highlight?: string; text?: RichTextInterface } | undefined>;
+  target?: (remId: string) => Promise<{ highlight?: string; text?: RichTextInterface; secret?: boolean } | undefined>;
   /** As in `PlainOptions`. */
   gone?: (remId: string) => boolean;
   /** The text stands inside a link already. */
@@ -246,8 +279,12 @@ export interface HtmlOptions {
 export interface CollectOptions extends HtmlOptions {
   /** The name of a tag, '' for a powerup, which RemNote doesn't draw as one. */
   tagName?: (tag: AnyRem) => Promise<string>;
+  /** The name of the tag or powerup that a property belongs to, by the property's rem. */
+  ownerOf?: (propertyId: string) => Promise<string>;
   /** Called once with the page's bullets, before they are drawn: time to look up what they refer to all at once. */
   prepare?: (bullets: AnyRem[]) => Promise<void>;
+  /** Whether RemNote hides this rem as private: for the page itself, and for what a portal shows. (Of a bullet on the page the walk knows.) */
+  secret?: (rem: AnyRem) => Promise<boolean>;
   /** Called when a question about how a bullet looks failed, and was taken for a no. */
   unsure?: () => void;
   /**
@@ -568,7 +605,7 @@ export const richTextToHtml = async (
   const out: string[] = [];
   const cloze = clozeMarks(out);
   const linked = (html: string, href?: string): string =>
-    href && !opts.noLinks ? around(html, `<a href="${escapeHtml(href)}">`, '</a>') : html;
+    href && !opts.noLinks && mayLink(href) ? around(html, `<a href="${escapeHtml(href)}">`, '</a>') : html;
   for (const el of rt as any[]) {
     cloze.at(el);
     if (typeof el === 'string') {
@@ -691,6 +728,11 @@ export interface NoteLine {
   /** An empty row that a tag put on a bullet and RemNote doesn't show (`Look.unseen`): not written, but hashed, as it always was. */
   unseen?: boolean;
   /**
+   * A row of Incremental Everything's (`Look.incremental`): neither written nor hashed. Collected only so the hash notes had
+   * before these were left out (up to v0.10.0) can be reproduced.
+   */
+  incremental?: boolean;
+  /**
    * The line belongs to RemNote's hidden References portal (or sits under it). Never written to
    * Zotero; collected only so the hash notes had before these were skipped can be reproduced.
    */
@@ -733,8 +775,17 @@ export const isPortal = (rem: AnyRem): boolean => rem?.type === RemType.PORTAL;
  * shown. It never appears in the doc, but `getChildrenRem()` returns it, so the notes writer and the
  * Items scan must skip it (R-031; confirmed by experiment 2026-11-05). Only portals pay a host call.
  */
-export const isSearchPortal = async (rem: AnyRem): Promise<boolean> =>
-  isPortal(rem) && (await swallow(Promise.resolve(rem.getPortalType?.()), undefined)) === PORTAL_TYPE.SEARCH_PORTAL;
+export const isSearchPortal = async (rem: AnyRem): Promise<boolean> => (await askSearchPortal(rem)) === true;
+
+/** The same, but undefined when RemNote refuses the answer. */
+export const askSearchPortal = async (rem: AnyRem): Promise<boolean | undefined> => {
+  if (!isPortal(rem)) return false;
+  try {
+    return (await rem.getPortalType?.()) === PORTAL_TYPE.SEARCH_PORTAL;
+  } catch {
+    return undefined;
+  }
+};
 
 /**
  * Is this child one of RemNote's own powerup property rems rather than user content?
@@ -773,10 +824,23 @@ interface Look {
   tags: AnyRem[];
   /** A property's row that RemNote doesn't show on the page (the day the bullet was tagged), and in which the user wrote nothing. */
   unseen: boolean;
+  /** A row of Incremental Everything's: when the bullet above it comes back, its priority. */
+  incremental: boolean;
+  /** Marked private. */
+  secret: boolean;
 }
 
 /** The codes of RemNote's own powerups that no question of the SDK's stands for. */
 const POWERUP = { DIVIDER: 'dv', EDIT_LATER: 'e', MULTIPLE_CHOICE: 'mc', PDF_HIGHLIGHT: 'n' };
+/** RemNote's mark for a private bullet. It hides the bullet, all under it, and every link to one of them (live, 2026-12-30). */
+export const PRIVATE_POWERUP = 'k';
+/** What RemNote shows in the place of such a bullet, and what a note says there: never its text (review S-08). */
+export const PRIVATE = '🔒 Private';
+/**
+ * What Incremental Everything's properties belong to, by its name, in the original as in mo's fork: Next Rep Date, Priority, First
+ * Added, Rotation. (By its code RemNote finds it only while that plugin runs; the rows are there all the same. Live, 2026-12-30.)
+ */
+const INCREMENTAL = 'Incremental';
 /** Those that RemNote shows as a chip beside a bullet. (It has more, for decks and templates; each would be one more question.) */
 const CHIPS = { x: 'Extra Card Detail', qx: 'Quiz Explanation', u: 'Disable Descendant Cards' };
 
@@ -790,6 +854,8 @@ const CHIPS = { x: 'Extra Card Detail', qx: 'Quiz Explanation', u: 'Disable Desc
  * Lines from RemNote's hidden References portal come back flagged `hidden`, their links resolved
  * through `refHidden` (default `ref`) so a caller can keep them out of its unreadable-link count.
  *
+ * So do Incremental Everything's rows, flagged `incremental`, at whatever depth and in portals, too.
+ *
  * `text` is what the hash sees, the same since 2026-11-06: a flashcard's back after a plain →, and nothing of the look.
  * `legacyText` is the line as older notes had it.
  *
@@ -797,9 +863,7 @@ const CHIPS = { x: 'Extra Card Detail', qx: 'Quiz Explanation', u: 'Disable Desc
  * order — and never a rem's own `children` list alone: RemNote fills that list only for rems it has
  * loaded this session, so in a fresh session it comes back EMPTY and every nested line was lost (all
  * 316 rewrites of mo's main account's first 0.6.2 preview, 2026-12-01; R-062). Anything a rem lists
- * that no read returned goes to `opts.missing`. A top-level row holding nothing but a reference to a
- * deleted rem — a deleted property's row — is left out, as notes before 0.6.3 had it; what lies under
- * it is kept.
+ * that no read returned goes to `opts.missing`.
  */
 export const collectBody = async (
   plugin: RNPlugin,
@@ -909,10 +973,19 @@ export const collectBody = async (
     }
   };
   const wayOf = (rem: AnyRem) => ask<string | undefined>(() => rem.getPracticeDirection?.(), undefined);
+  // When RemNote refuses this answer the note is held back, as for a bullet that didn't come: its text may be private.
+  const isMarkedPrivate = async (rem: AnyRem): Promise<boolean> => {
+    try {
+      return !!(await rem.hasPowerup?.(PRIVATE_POWERUP));
+    } catch {
+      opts.missing?.(rem._id);
+      return true;
+    }
+  };
   const lookOf = async (rem: AnyRem): Promise<Look> => {
     const has = (code: string) => ask<boolean>(() => rem.hasPowerup?.(code), false);
     const row = soleReference(rem.text);
-    const [numbered, size, status, page, quote, code, divider, marks, later, highlight, pinned, tags, place, way] = await Promise.all([
+    const [numbered, size, status, page, quote, code, divider, marks, later, highlight, pinned, tags, place, ofPowerup, way, secret] = await Promise.all([
       ask<boolean>(() => rem.isListItem?.(), false),
       ask<string | undefined>(() => rem.getFontSize?.(), undefined),
       // Not isTodo(): that says no for a to-do without a status, which RemNote draws with its box (live, 2026-12-27).
@@ -927,7 +1000,9 @@ export const collectBody = async (
       has(POWERUP.PDF_HIGHLIGHT),
       ask<AnyRem[]>(() => rem.getTagRems?.(), []),
       row ? ask<number>(() => rem.positionAmongstVisibleSiblings?.(), 0) : 0,
+      row ? ask<boolean>(() => rem.isPowerupProperty?.(), false) : false,
       hasContent(rem.backText) ? wayOf(rem) : undefined,
+      isMarkedPrivate(rem),
     ]);
     // RemNote also hides lines of the user's: a finished to-do while completed ones are collapsed, a bullet tagged with the
     // one above it. So it must be a property's row, too (HX-01).
@@ -935,10 +1010,11 @@ export const collectBody = async (
       const property = await plugin.rem.findOne(row._id);
       return !!property && ((await property.isSlot()) || (await property.isPowerupSlot()));
     };
-    const unseen = place < 0 && (await ask(ofProperty, false)) && (!hasContent(rem.backText) || (await isPropertyRem(rem)));
+    const incremental = ofPowerup && (await opts.ownerOf?.(row._id)) === INCREMENTAL;
+    const unseen = !incremental && place < 0 && (await ask(ofProperty, false)) && (!hasContent(rem.backText) || (await isPropertyRem(rem)));
     const heading = Number(/^H([1-6])$/.exec(size ?? '')?.[1]) || undefined;
     const todo = status ? (status === 'Finished' ? 'done' : 'open') : undefined;
-    return { numbered, heading, todo, page, quote, code, divider, marks: marks.flat(), later, highlight, pinned, tags, unseen, way };
+    return { numbered, heading, todo, page, quote, code, divider, marks: marks.flat(), later, highlight, pinned, tags, unseen, incremental, way, secret };
   };
   // The questions of a hundred bullets at once: RemNote answers thousands in the time that a few hundred take one by one.
   const looks = new Map<string, Look>();
@@ -1008,12 +1084,11 @@ export const collectBody = async (
   };
 
   const seen = new Set<string>();
-  /** `under` says what the bullet stands under: the hidden portal, or a portal, which gives the children it shows (`shown`). */
+  /** `under` says what the bullet stands under: the hidden portal, a portal, which gives the children it shows (`shown`), a private bullet. */
   const walk = async (
     rem: AnyRem,
     depth: number,
-    under: { hidden?: boolean; shown?: Map<string, AnyRem[]> },
-    isRoot: boolean,
+    under: { hidden?: boolean; shown?: Map<string, AnyRem[]>; secret?: boolean },
     letter = ''
   ): Promise<void> => {
     const borrowed = !!under.shown;
@@ -1033,37 +1108,35 @@ export const collectBody = async (
       }
       hidden = kind === 'search';
     }
-    const resolve = hidden ? refHidden : ref;
-    // A row holding nothing but a reference to a rem that is gone is the row of a property that no longer
-    // exists (R-062) when RemNote marked the reference as deleted (any depth: 9,229 top-level rows of a deleted
-    // template in mo's paper docs, and 18 nested rows of two others) or, at the top level, when it has a
-    // value (245 rows pointing at rems that never existed). It is left out, as every note before 0.6.3 had
-    // it (its front read ''), its lookup not counted as unreadable; what lies under it is kept. A top-level
-    // row of that shape whose target exists has no value in mo's library (1,604 rows, all references to
-    // highlights), so a failed read of one is still held back.
-    const soleRef = !hidden ? soleReference(rem.text) : undefined;
-    let orphanRow = false;
-    if (soleRef && isRoot && !portal && hasContent(rem.backText)) {
-      // Decided on this lookup alone: `gone` follows the latest read of each target.
-      await refHidden(soleRef._id, soleRef);
-      orphanRow = !!opts.gone?.(soleRef._id);
+    const look = hidden || portal ? undefined : looks.get(rem._id) ?? (await lookOf(rem));
+    // Incremental Everything's rows are no part of the page, wherever they stand (mo, 2026-12-30): the date moves with every review.
+    // One is kept aside, for the hash that notes had before, and what the user put under it takes its place.
+    const incremental = !!look?.incremental;
+    const resolve = hidden || incremental ? refHidden : ref;
+    const kids = under.shown?.get(rem._id) ?? (borrowed ? [] : await childrenOf(rem, hidden));
+    const secret = !hidden && (!!under.secret || !!look?.secret);
+    // With something under it the row is written, and so it is in a portal, where RemNote shows it (live, 2026-12-27).
+    const unseen = !!look?.unseen && !borrowed && !kids.length;
+    if (secret && !incremental) {
+      // Its text isn't read, let alone sent: RemNote shows a lock in its place, and one for each bullet under it.
+      if (portal || unseen) return;
+      lines.push({ depth, text: PRIVATE, legacyText: PRIVATE, html: PRIVATE, ...(borrowed ? { borrowed } : {}) });
+      for (const kid of kids) await walk(kid, depth + 1, { shown: under.shown, secret });
+      return;
     }
+    // A line that is only a link to something deleted since is a line all the same: RemNote shows what it linked to, and
+    // its card's back. The rows that a deleted template leaves behind look like that, too (review G-02; from 0.6.3 to
+    // 0.10.0 they were left out, and with them the user's own quotes and cards).
     const plain: PlainOptions = { alias: opts.alias, gone: opts.gone };
-    const front = orphanRow ? '' : (await richTextToPlain(rem.text, resolve, plain)).trim();
-    if (!orphanRow && soleRef && deletedTarget(soleRef, opts.gone) !== undefined) orphanRow = true;
-    const back = orphanRow || portal ? '' : (await richTextToPlain(rem.backText, resolve, plain)).trim();
-    const text = orphanRow ? '' : back ? `${front} ${ARROW.forward} ${back}`.trim() : front;
+    const front = (await richTextToPlain(rem.text, resolve, plain)).trim();
+    const back = portal ? '' : (await richTextToPlain(rem.backText, resolve, plain)).trim();
+    const text = back ? `${front} ${ARROW.forward} ${back}`.trim() : front;
     // Before 2026-11-06: the front only, with every reference as its target's name. Looked up through
     // `refHidden`, which never counts an unreadable link — this text is never pushed.
     const legacyText = (await richTextToPlain(rem.text, refHidden, { legacy: true })).trim();
 
-    const kids = under.shown?.get(rem._id) ?? (borrowed ? [] : await childrenOf(rem, hidden));
-    if (orphanRow && !kids.length) return; // it leaves no gap either
-    const look = hidden || portal ? undefined : looks.get(rem._id) ?? (await lookOf(rem));
-    // With something under it the row is written, and so it is in a portal, where RemNote shows it (live, 2026-12-27).
-    const unseen = !!look?.unseen && !borrowed && !kids.length;
-    const html = look && !orphanRow && !unseen ? await draw(rem, look, kids, letter) : '';
-    const told = { ...(hidden ? { hidden } : {}), ...(unseen ? { unseen } : {}) };
+    const html = look && !unseen && !incremental ? await draw(rem, look, kids, letter) : '';
+    const told = { ...(hidden ? { hidden } : {}), ...(unseen ? { unseen } : {}), ...(incremental ? { incremental } : {}) };
     if (portal) lines.push({ depth, text, legacyText, html, portal, ...told });
     else
       lines.push({
@@ -1080,7 +1153,7 @@ export const collectBody = async (
       });
     if (portal && !hidden) await borrow(rem, depth + 1);
     const letters = look ? await lettersOf(rem, kids) : undefined;
-    for (const kid of kids) await walk(kid, depth + 1, { hidden, shown: under.shown }, false, letters?.get(kid._id));
+    for (const kid of kids) await walk(kid, incremental ? depth : depth + 1, { hidden, shown: under.shown, secret }, letters?.get(kid._id));
   };
 
   /** What a portal shows: bullets of other pages, without those folded in it. */
@@ -1096,12 +1169,13 @@ export const collectBody = async (
     const ids = new Set(shown.map((r) => r._id));
     const under = new Map<string, AnyRem[]>();
     for (const r of shown) if (ids.has(r.parent)) under.set(r.parent, [...(under.get(r.parent) ?? []), r]);
-    for (const r of shown) if (!ids.has(r.parent)) await walk(r, depth, { shown: under }, false);
+    for (const r of shown) if (!ids.has(r.parent)) await walk(r, depth, { shown: under, secret: await opts.secret?.(r) });
   };
 
   // The top-level rems as getDescendants() returned them where it did: read after the whole subtree
   // was, their own `children` lists are the fullest.
-  for (const r of roots) await walk(byId.get(r?._id) ?? r, 0, {}, true);
+  const secret = await opts.secret?.(doc);
+  for (const r of roots) await walk(byId.get(r?._id) ?? r, 0, { secret });
   return lines;
 };
 
