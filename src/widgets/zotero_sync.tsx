@@ -2,6 +2,7 @@ import { renderWidget, usePlugin } from '@remnote/plugin-sdk';
 import { useEffect, useRef, useState } from 'react';
 import {
   applySyncPlan,
+  besideWhy,
   buildSyncContext,
   computeSyncPlan,
   holdsOwn,
@@ -44,7 +45,7 @@ const whatIsOn = (e: DeleteEntry): string => {
     e.lost && `${bullets(e.lost)} on it that RemNote names, but doesn't give just now`,
   ].filter(Boolean);
   const all = on.length > 2 ? `${on[0]}, ${on[1]} and ${on[2]}` : on.join(' and ');
-  if (e.loose) return `starts unticked: it is a bullet, not a page${all && `, with ${all}`}`;
+  if (e.loose) return `starts unticked: it is ${e.loose}, not a page${all && `, with ${all}`}`;
   return `starts unticked: ${all}, which would go with it`;
 };
 
@@ -277,7 +278,7 @@ export const ZoteroSync = () => {
               e.adds.length && `adds ${e.adds.join(', ')}`,
               e.removes.length && `removes ${e.removes.join(', ')}`,
               e.unread && `leaves out ${e.unread} tag${e.unread === 1 ? '' : 's'} RemNote can't read just now`,
-              e.beside && `starts unticked: a second page of this paper has ${e.beside.join(', ')} — to keep ${e.beside.length === 1 ? 'it' : 'them'}, add ${e.beside.length === 1 ? 'it' : 'them'} to this page, too`,
+              e.beside && `starts unticked: ${besideWhy(e)} — to keep ${e.beside.length === 1 ? 'it' : 'them'}, add ${e.beside.length === 1 ? 'it' : 'them'} to this page, too`,
             ]
               .filter(Boolean)
               .join(' · '),
@@ -458,7 +459,7 @@ export const ZoteroSync = () => {
       }
       if (newPlan.pagesUntold) {
         parts.push(
-          `${newPlan.pagesUntold}. So a paper may have a page that wasn't seen. What would be created or matched is left unticked, and so is each tag push that takes a tag away. Wait a minute and click Get from Zotero again; if it stays so, tick what you know to be right.`
+          `${newPlan.pagesUntold}. So a paper may have a page that wasn't seen. What would be created or matched is left unticked, and so is each tag push that takes a tag away. Wait a minute and click Get from Zotero again; if it stays so, restart RemNote and try once more, or tick what you know to be right.`
         );
       }
       const linked = newPlan.toDelete.filter((e) => e.linked).length;

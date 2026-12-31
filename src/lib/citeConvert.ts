@@ -483,6 +483,7 @@ export async function convertCitations(
         if (!rt || !sameCitations(before, occurrences)) throw new Skip('its citations changed after the scan — run the command again');
 
         const edits: GroupEdit[] = [];
+        const converted: string[] = [];
         for (const g of found) {
           const remIds: string[] = [];
           const leftover: number[] = [];
@@ -491,7 +492,9 @@ export async function convertCitations(
             if (!pages) leftover.push(n);
             for (const id of pages ?? []) if (!remIds.includes(id)) remIds.push(id);
           }
-          if (remIds.length) edits.push({ elIndex: g.elIndex, start: g.group.start, end: g.group.end, remIds, leftover });
+          if (!remIds.length) continue;
+          edits.push({ elIndex: g.elIndex, start: g.group.start, end: g.group.end, remIds, leftover });
+          converted.push(`[${g.group.numbers.filter((n) => !leftover.includes(n)).join(', ')}]`);
         }
         if (!edits.length) continue;
         const next = rewriteRichText(rt, edits);
@@ -500,7 +503,8 @@ export async function convertCitations(
         written += edits.length;
         groupsConverted += edits.length;
         citesWritten += edits.reduce((s, e) => s + e.remIds.length, 0);
-        log?.log('convert', `Rem ${rem._id} (${field}): "${(rt as unknown[]).map(elementText).join('').slice(0, 160)}" → ${edits.length} group(s) converted.`);
+        // (Not the bullet's text: the Log is made to be shown, and the bullet may be a private one.)
+        log?.log('convert', `Rem ${rem._id} (${field}): ${converted.join(' ')} converted.`);
       }
     } catch (err) {
       const reason = err instanceof Skip ? err.message : `writing it failed: ${errMsg(err)}`;

@@ -54,6 +54,7 @@ import {
   type AliasResolver,
   aMomentLater,
   asKept,
+  asRead,
   askSearchPortal,
   type BuiltNote,
   buildNote,
@@ -73,6 +74,7 @@ import {
   type NoteSource,
   remnoteDeepLink,
   hashedText,
+  readAlias,
   readNoteMark,
   readRichText,
   safeRichTextToString,
@@ -88,7 +90,6 @@ import {
   doiUrl,
   findItemsDocs,
   findRoot,
-  keysOf,
   namedOnly,
   normalizeDoi,
   noteAdded,
@@ -215,8 +216,8 @@ export interface DeleteEntry {
   holds?: number;
   /** It has a text on its own back, as a card has that was typed straight into Items (JX-02). */
   back?: boolean;
-  /** It is no page, but a bullet that the user typed into Items, or a portal. */
-  loose?: boolean;
+  /** It is no page: what the user put into Items instead, in words. */
+  loose?: 'a bullet' | 'a portal';
   /** How many bullets RemNote names on it, but doesn't give (JX-06). */
   lost?: number;
   /** A page without a Zotero key that is named by the citation key of a paper which has a page already (review G-05). */
@@ -278,9 +279,17 @@ export interface PushEntry {
   withoutFill?: string[];
   /** How many references in Rating or Tags RemNote couldn't read: the push goes without what they stand for. */
   unread?: number;
-  /** Of `removes`, those that a second page of the paper has, or may have: the row starts unticked while that page is there (JX-14). */
+  /**
+   * Of `removes`, those that a second page of the paper has: the row starts unticked while that page is there (JX-14).
+   * `besideMay`: or may have, since not all of that page's tags could be read.
+   */
   beside?: string[];
+  besideMay?: boolean;
 }
+
+/** Why a push waits that takes a tag away: for its row, the Log and the page's Sync. */
+export const besideWhy = (e: Pick<PushEntry, 'beside' | 'besideMay'>): string =>
+  `a second page of this paper ${e.besideMay ? 'may have' : 'has'} ${(e.beside ?? []).join(', ')}`;
 
 /**
  * A keyless doc under `Zotero/Items` whose NAME exactly matches a Zotero item's citation key
@@ -747,6 +756,8 @@ export interface SyncContext {
   foldsTo?: Map<string, string>;
   /** The preview said that RemNote didn't give all pages (`SyncPlan.pagesUntold`). */
   pagesUntold?: boolean;
+  /** The papers' pages that the notes came upon inside another page (`buildNoteForDoc`), by their ids. */
+  papersOnPages?: Map<string, PluginRem>;
 }
 
 /**
@@ -2017,14 +2028,28 @@ interface TaggedPage {
   statusEmpty: boolean;
 }
 
-/** Of the tags that a push would take off a paper, those that another page of it has, or may have: they would leave Zotero before the user has said what becomes of that page (JX-14). */
-async function tagsBeside(plugin: RNPlugin, ctx: SyncContext, removes: string[], others: PluginRem[]): Promise<string[]> {
-  const beside = new Set<string>();
+/**
+ * Of the tags that a push would take off a paper, those that another page of it has, or may have: they would leave Zotero before
+ * the user has said what becomes of that page (JX-14). A tag that can't be read there may be any of them (MX-09).
+ */
+async function tagsBeside(
+  plugin: RNPlugin,
+  ctx: SyncContext,
+  removes: string[],
+  others: PluginRem[]
+): Promise<Pick<PushEntry, 'beside' | 'besideMay'>> {
+  const has = new Set<string>();
+  const may = new Set<string>();
   for (const other of removes.length ? others : []) {
     const theirs = await computePushTags(plugin, ctx, other);
-    for (const tag of removes) if (!theirs.ok || !tagsNotIn(theirs.tags, [tag]).length) beside.add(tag);
+    for (const tag of removes) {
+      if (theirs.ok && !tagsNotIn(theirs.tags, [tag]).length) has.add(tag);
+      else if (!theirs.ok || theirs.unresolved.length) may.add(tag);
+    }
   }
-  return [...beside];
+  const beside = removes.filter((tag) => has.has(tag) || may.has(tag));
+  if (!beside.length) return {};
+  return { beside, ...(beside.some((tag) => !has.has(tag)) ? { besideMay: true } : {}) };
 }
 
 /**
@@ -2076,7 +2101,7 @@ async function compareTags(
     // Nothing but the Status that this run fills: that takes its tag along by itself.
     const onlyFill = !!push.withoutFill && sameTags(push.withoutFill, zoteroTags);
     if ((adds.length || removes.length) && !onlyFill) {
-      const beside = await tagsBeside(plugin, ctx, removes, second.get(item.key) ?? []);
+      const waits = await tagsBeside(plugin, ctx, removes, second.get(item.key) ?? []);
       toPushTags.push({
         id: `p:${page._id}`,
         name,
@@ -2089,12 +2114,12 @@ async function compareTags(
         removes,
         ...(push.withoutFill ? { withoutFill: push.withoutFill } : {}),
         ...(unread ? { unread } : {}),
-        ...(beside.length ? { beside } : {}),
+        ...waits,
       });
       const what = [adds.length && `adds ${adds.join(', ')}`, removes.length && `removes ${removes.join(', ')}`].filter(Boolean).join('; ');
       const without = unread ? `; without ${push.unresolved.join(', ')}, which RemNote can't read` : '';
-      const waits = beside.length ? `; left unticked: a second page of this paper has ${beside.join(', ')}` : '';
-      tell(toPushTags.length, LOG_LIST_CAP, `${shown} — ${what}${without} → Zotero tags [${push.tags.join(', ')}]${waits}.`);
+      const left = waits.beside ? `; left unticked: ${besideWhy(waits)}` : '';
+      tell(toPushTags.length, LOG_LIST_CAP, `${shown} — ${what}${without} → Zotero tags [${push.tags.join(', ')}]${left}.`);
     } else if (unread) {
       tell(++tagsUnread, HELD_LOG_CAP, `${shown} — its tags match Zotero's but for ${push.unresolved.join(', ')}, which RemNote can't read (id=${page._id}).`);
     }
@@ -2504,7 +2529,7 @@ export async function foldLookupDuplicate(
   for (const { _id } of await duplicate.remsReferencingThis()) {
     const refRem = await asItIs(_id);
     if ([...(refRem.text ?? []), ...(refRem.backText ?? [])].some((el) => typeof el !== 'string' && (el as { _id?: string })._id === duplicate._id))
-      throw new Error(`"${await remName(plugin, refRem)}" still points at it`);
+      throw new Error(`a bullet still points at it (${_id})`); // (not its text: it may be private, and this goes into the Log)
   }
   if ((await holders(plugin, duplicate, 'links')).length) throw new Error('something has it as a tag, or shows it in a portal');
   // Chunked like every other deletion — a dup can still carry a subtree big enough to raise
@@ -2513,18 +2538,19 @@ export async function foldLookupDuplicate(
   log?.log('apply', `  folded duplicate "${dup.name}" under ${dup.docName} into the oldest copy.`);
 }
 
-/** The ids of what a rem still holds, RemNote's own machinery aside (`but`): its children as listed, those its subtree shows, and those it names itself. */
+/**
+ * The ids of what a rem still holds, RemNote's own machinery aside (`but`): its children as listed, those its subtree shows, and
+ * those it names itself, also when RemNote doesn't give them (K-4: they would go with it).
+ */
 async function stillUnder(plugin: RNPlugin, rem: PluginRem, but: (r: PluginRem) => Promise<boolean> = isStructuralRem): Promise<string[]> {
   const found = new Map((await rem.getChildrenRem()).map((r) => [r._id, r]));
   const under = await rem.getDescendants();
   const ids = new Set(under.map((r) => r._id));
   // One whose own parent wasn't returned counts too: something above it went missing.
   for (const r of under) if (r.parent === rem._id || !ids.has(r.parent ?? '')) found.set(r._id, r);
-  for (const id of (rem.children as string[] | undefined) ?? []) {
-    const r = found.has(id) ? undefined : await plugin.rem.findOne(id);
-    if (r?.parent === rem._id) found.set(id, r);
-  }
-  const left: string[] = [];
+  const named = await namedOnly(plugin, [rem], new Set([...found.keys(), ...ids]));
+  for (const r of named.found) found.set(r._id, r);
+  const left: string[] = [...named.lost];
   for (const r of found.values()) if (!(await but(r))) left.push(r._id);
   return left;
 }
@@ -2829,16 +2855,19 @@ export async function buildNoteForDoc(
   // `getAliases` hands back no ids — but RemNote's own rendering of the reference names it: one call per
   // distinct alias, cached. If that comes back empty the target's own name stands in, counted as usual.
   const alias: AliasResolver = async (el, fallback) => {
-    if ((await lookup(el._id)) && (await target(el._id))?.secret) return PRIVATE;
+    const look = (await lookup(el._id)) ? await target(el._id) : undefined;
+    if (look?.secret) return PRIVATE;
     const key = `alias~${el._id}~${el.aliasId}`;
     const cached = ctx.refNameCache.get(key);
     if (cached !== undefined) return cached;
     // RemNote answers an alias's text only once the rem it belongs to is loaded: in a session that hasn't
     // loaded it, toString gives '' however often it is asked, and the target's own text stood in for the
     // alias (4 of 86 papers with aliases, in the throwaway, 2026-12-01). Looking the target up loads it.
+    const notTold = untold.size;
     const aliasText = async (): Promise<string> => {
       try {
-        return (await plugin.richText.toString([{ i: 'q', _id: el._id, aliasId: el.aliasId } as any])).trim();
+        const rem = await plugin.rem.findOne(el._id);
+        return rem ? (await readAlias(plugin, el, rem, secretRem)).trim() : '';
       } catch {
         return '';
       }
@@ -2849,11 +2878,10 @@ export async function buildNoteForDoc(
       const name = await fallback(el._id, el);
       // The fallback read the target again; if that read found it, RemNote can answer the alias now.
       if (!gone.has(el._id)) shown = await aliasText();
-      if (!shown) return name;
+      // (A picture whose text RemNote refuses to tell has no name. It is drawn all the same, so it goes by its address.)
+      if (!shown) return name || asRead(look?.text ?? []);
     }
-    // (For an alias that is there no more RemNote answers the target's name, with all that is private in it.)
-    if (shown === (await resolveRefName(plugin, ctx, el._id).catch(() => shown))) return fallback(el._id, el);
-    ctx.refNameCache.set(key, shown);
+    if (untold.size === notTold) ctx.refNameCache.set(key, shown);
     return shown;
   };
   const remLink = ctx.kbId
@@ -2957,6 +2985,7 @@ export async function buildNoteForDoc(
     linkUrl,
     target,
     secret: secretHere,
+    paper: (rem) => void ctx.papersOnPages?.set(rem._id, rem),
     // One by one, these look-ups were most of the time that a preview took, above all the wait for a rem that is gone.
     prepare: async (bullets: PluginRem[]) => {
       const elements = bullets.flatMap((r) => [...(r.text ?? []), ...(r.backText ?? [])]) as { i?: string; _id?: string; qId?: string }[];
@@ -3016,9 +3045,10 @@ export async function buildNoteForDoc(
 
   // (The page's own name is a citation key, but it can be a text with links like any other.)
   const inName = (doc.text ?? []).some((el) => typeof el !== 'string') && name === (await remName(plugin, doc));
+  const title = inName ? (await shownName(doc.text)).text : name;
   const src: NoteSource = {
-    title: inName ? (await shownName(doc.text)).text : name,
-    docUrl: ctx.kbId ? remnoteDeepLink(ctx.kbId, doc._id, name) : undefined,
+    title,
+    docUrl: ctx.kbId ? remnoteDeepLink(ctx.kbId, doc._id, title) : undefined, // (the address holds the name as well: MX-03)
     lines,
     referencedBy,
   };
@@ -3057,10 +3087,13 @@ export async function buildNoteForDoc(
 /** The same run, but with nothing kept of what the references, links and tags of a page point at. */
 const afresh = (ctx: SyncContext): SyncContext => ({ ...ctx, refNameCache: new Map(), refLookCache: new Map(), privateCache: new Map() });
 
+/** A page that was read once, asked for anew: RemNote has loaded it by now, and it names what stands on it (`namedOnly` says why). */
+const loaded = (plugin: RNPlugin, doc: PluginRem): Promise<PluginRem> => plugin.rem.findOne(doc._id).then((now) => now ?? doc, () => doc);
+
 /**
  * The second reading of a page whose note is about to be sent. It keeps nothing from the first: what is asked only once per
  * run would be as empty the second time as it was the first (HX-02). When the two differ, the pages after this one
- * ask anew as well.
+ * ask anew as well. The page itself is asked for anew, too, so that a bullet which no list gives is noticed (K-4).
  */
 async function readAgain(
   plugin: RNPlugin,
@@ -3070,7 +3103,7 @@ async function readAgain(
   abstract: string | undefined,
   first: NoteBuild | null
 ): Promise<NoteBuild | null> {
-  const again = await buildNoteForDoc(plugin, afresh(ctx), doc, name, abstract, first);
+  const again = await buildNoteForDoc(plugin, afresh(ctx), await loaded(plugin, doc), name, abstract, first);
   if (again?.html !== first?.html) {
     ctx.refNameCache.clear();
     ctx.refLookCache.clear();
@@ -3084,8 +3117,12 @@ const quoted = (text: string): string => `"${text.length > 40 ? `${text.slice(0,
 /** A bullet's text for a message, '' when it has none. The popup may be seen by others, and the Log is made to be shown: what is private is a lock there, too (JX-12). */
 async function wordsOf(plugin: RNPlugin, ctx: SyncContext, rem: PluginRem): Promise<string> {
   const hides = (r: PluginRem): Promise<boolean> => isPrivate(plugin, ctx, r).catch(() => true);
-  return (await hides(rem)) ? PRIVATE : (await readRichText(plugin, rem.text, hides)).text.trim();
+  return (await hides(rem)) ? PRIVATE : (await readRichText(plugin, rem.text, hides).catch(() => ({ text: PRIVATE }))).text.trim();
 }
+
+/** A page's name for its row, a message and the Log. It is a citation key as a rule; in one that holds links, what is private is a lock (MX-12). */
+const nameToShow = async (plugin: RNPlugin, ctx: SyncContext, page: PluginRem, name: string): Promise<string> =>
+  page.text?.some((el) => typeof el !== 'string' && el.i === 'q') ? wordsOf(plugin, ctx, page) : name;
 
 /** The document a bullet is in, by its name: the closest one, else whatever is at the top. For a page, the one it is in (`above`). */
 async function documentOf(plugin: RNPlugin, ctx: SyncContext, bullet: PluginRem, above = false): Promise<string> {
@@ -3190,7 +3227,7 @@ async function confirmNoUserNotes(
 ): Promise<boolean> {
   try {
     await doc.getChildrenRem();
-    return (await buildNoteForDoc(plugin, afresh(ctx), doc, name, abstract)) === null;
+    return (await buildNoteForDoc(plugin, afresh(ctx), await loaded(plugin, doc), name, abstract)) === null;
   } catch {
     return false;
   }
@@ -3277,10 +3314,24 @@ export async function computeSyncPlan(
   const insidePages = new Set<string>();
   /** The other pages of a paper that has several, by its key. */
   const second = new Map<string, PluginRem[]>();
-  const addSecond = (key: string, page: PluginRem): void => void second.set(key, [...(second.get(key) ?? []), page]);
+  const addSecond = (key: string, page: PluginRem): void => {
+    const known = second.get(key) ?? [];
+    if (!known.some((other) => other._id === page._id)) second.set(key, [...known, page]);
+  };
+  ctx.papersOnPages = new Map();
+  const byCitekey = new Map<string, ZoteroItem[]>();
+  for (const item of items) {
+    const ck = item.data.citationKey?.trim();
+    if (ck) byCitekey.set(ck, [...(byCitekey.get(ck) ?? []), item]);
+  }
+  /** The key of the paper that a page inside another one is of, '' when that can't be told. One that was tagged, but never got its key, is known by its name, as it is directly under Items. */
+  const paperOf = async (page: PluginRem, name: string): Promise<string> => (await storedKey(page)) || byCitekey.get(name)?.[0].key || '';
   /** Why a paper that seems to have no page may have one all the same (JX-03). */
   const untold: string[] = [];
-  /** Pages that RemNote didn't give whole: what is missing in one may be the page of a paper. */
+  /**
+   * Pages of the user's own that RemNote didn't give whole: what is missing in one may be the page of a paper. (On a paper's page
+   * it holds back that page's note, and nothing else: one bullet that never comes mustn't leave every new page unticked for good.)
+   */
   const partly: string[] = [];
 
   // The papers' pages, asked for in a second way, by their tag (~50-200 ms for 1,500): RemNote leaves out of a list any rem
@@ -3313,12 +3364,14 @@ export async function computeSyncPlan(
     log?.log('plan', `Raw children of Items (incl. Remnote-internal rems): ${children.length}.`);
 
     // ── Pass 0: classify children (skip internal; split keyed vs keyless). ──
-    const keyedDocs: { child: PluginRem; name: string; key: string }[] = [];
-    const keylessDocs: { child: PluginRem; name: string }[] = [];
+    // (`name` is what a page is known by, `title` what is shown of it: MX-12.)
+    const keyedDocs: { child: PluginRem; name: string; title: string; key: string }[] = [];
+    const keylessDocs: { child: PluginRem; name: string; title: string }[] = [];
     let keysMissing = 0;
     for (const child of children) {
       const name = await remName(plugin, child);
-      const shown = name || '(untitled)';
+      const title = await nameToShow(plugin, ctx, child, name);
+      const shown = title || '(untitled)';
       // Skip Remnote's internal/auto-generated rems (powerup machinery, slots, hidden
       // status rems): getChildrenRem() returns these, but they aren't user content and must
       // never be deleted or surfaced as items.
@@ -3341,7 +3394,7 @@ export async function computeSyncPlan(
         continue;
       }
       if (!key) keylessPages.set(child._id, child.updatedAt);
-      if (key) keyedDocs.push({ child, name, key });
+      if (key) keyedDocs.push({ child, name, title, key });
       else if (internal === undefined) {
         leftAlone += 1;
         log?.log('plan', `  LEFT ALONE "${(await wordsOf(plugin, ctx, child)) || '(untitled)'}" — RemNote doesn't say just now whether this is a page of yours or something of its own; the next sync asks again (id=${child._id}).`);
@@ -3349,12 +3402,12 @@ export async function computeSyncPlan(
         // A page gets its version last, after its key: this is a finished one, and its key wasn't given (JX-03).
         leftAlone += 1;
         keysMissing += 1;
-        log?.log('plan', `  LEFT ALONE "${shown}" — this page was synced before, but RemNote doesn't give its Zotero key; the next sync asks again (id=${child._id}).`);
+        log?.log('plan', `  LEFT ALONE "${shown}" — this page was synced before, but RemNote doesn't give its Zotero key; the next sync asks again. If it stays so, tick its paper under Will create, and merge this page into the new one (id=${child._id}).`);
       } else if ((await wholeRichText(plugin, child.text)) === null) {
         // Neither matched nor deleted by a name that isn't all there (review F2).
         leftAlone += 1;
         log?.log('plan', `  LEFT ALONE "${(await wordsOf(plugin, ctx, child)) || '(untitled)'}" — RemNote can't read its whole name just now; if it stays so, mend the link in its name that points at a rem that is gone (id=${child._id}).`);
-      } else keylessDocs.push({ child, name });
+      } else keylessDocs.push({ child, name, title });
     }
     if (keysMissing) untold.push(`RemNote didn't give the Zotero key of ${keysMissing} page(s) synced before`);
     // (Asked for what is under a rem that it doesn't find, RemNote answers an empty list. In a library that was synced before, all
@@ -3363,7 +3416,7 @@ export async function computeSyncPlan(
 
     // ── Pass 1: duplicate-key guard — one Zotero key per doc. Keep the OLDEST doc (earliest
     // createdAt; most likely to carry accumulated links/notes); newer copies → Will delete. ──
-    const winnerByKey = new Map<string, { child: PluginRem; name: string; key: string }>();
+    const winnerByKey = new Map<string, (typeof keyedDocs)[number]>();
     for (const doc of keyedDocs) {
       const prev = winnerByKey.get(doc.key);
       if (!prev) {
@@ -3375,16 +3428,16 @@ export async function computeSyncPlan(
       winnerByKey.set(doc.key, winner);
       addSecond(doc.key, loser.child);
       abstracts.set(loser.child._id, itemByKey.get(doc.key)?.data.abstractNote ?? '');
-      toDelete.push({ id: `d:${loser.child._id}`, name: loser.name, reason: 'duplicate-key', rem: loser.child, key: doc.key, mark: '' });
+      toDelete.push({ id: `d:${loser.child._id}`, name: loser.title, reason: 'duplicate-key', rem: loser.child, key: doc.key, mark: '' });
     }
 
     for (const [key, { child }] of winnerByKey) winnerIds.set(key, child._id);
 
     // ── Pass 2: reconcile each unique keyed doc against Zotero. ──
-    for (const { child, name, key } of winnerByKey.values()) {
-      const shown = name || '(untitled)';
+    for (const { child, name, title, key } of winnerByKey.values()) {
+      const shown = title || '(untitled)';
       if (!zoteroKeys.has(key)) {
-        toDelete.push({ id: `d:${child._id}`, name, reason: 'missing-from-zotero', rem: child, key, mark: '' });
+        toDelete.push({ id: `d:${child._id}`, name: title, reason: 'missing-from-zotero', rem: child, key, mark: '' });
         continue;
       }
       keptKeys.add(key);
@@ -3395,7 +3448,7 @@ export async function computeSyncPlan(
       // read must not pass for an unset slot.
       const storedV = await readSlotStrict(child, SLOTS.version);
       if (!storedV) {
-        toMatch.push({ id: `m:${child._id}`, name, rem: child, item, resume: true });
+        toMatch.push({ id: `m:${child._id}`, name: title, rem: child, item, resume: true });
         if (listed < LOG_LIST_CAP)
           log?.log(
             'plan',
@@ -3452,7 +3505,7 @@ export async function computeSyncPlan(
       // of the version gate.
       const realKey = item.data.citationKey?.trim();
       if (realKey && nameKey(name) !== nameKey(realKey))
-        changes.unshift({ field: 'name', fromDisplay: name || '(untitled)', toDisplay: realKey });
+        changes.unshift({ field: 'name', fromDisplay: shown, toDisplay: realKey });
       // Status: an EMPTY one is filled with the default, as on create — never one the user set (R-006).
       // Checked on every kept doc, independent of the version gate: a doc an older run left without a
       // Status is otherwise up to date. A Status that can't be told is not taken for an empty one.
@@ -3461,18 +3514,18 @@ export async function computeSyncPlan(
       const statusEmpty = (await statusIsEmpty(plugin, ctx, child, user)) === true;
       if (statusEmpty) changes.push({ field: 'status', fromDisplay: '(empty)', toDisplay: DEFAULT_STATUS });
       if (changes.length > 0) {
-        toUpdate.push({ id: `u:${child._id}`, name, rem: child, item, changes });
+        toUpdate.push({ id: `u:${child._id}`, name: title, rem: child, item, changes });
         if (listed < LOG_LIST_CAP)
           log?.log(
             'plan',
             `  UPDATE "${shown}" — ${changes.map((c) => c.field).join(', ')} (id=${child._id}).`
           );
       } else {
-        alreadyPresent.push({ id: `k:${child._id}`, key, name });
+        alreadyPresent.push({ id: `k:${child._id}`, key, name: title });
         if (listed < LOG_LIST_CAP) log?.log('plan', `  KEEP   "${shown}" — key ${key} up to date.`);
       }
 
-      tagged.push({ page: child, name, item, user, statusEmpty });
+      tagged.push({ page: child, name: title, item, user, statusEmpty });
 
       // Notes → Zotero (one-way, like tags). The note is what it should be when it shows what the page shows
       // (`sameLook`), and no timestamp is asked: rem.updatedAt advances on cross-device save (finding F1). What
@@ -3492,7 +3545,7 @@ export async function computeSyncPlan(
               if (await confirmNoUserNotes(plugin, ctx, child, name, item.data.abstractNote)) {
                 toTrashNotes.push({
                   id: `nd:${child._id}`,
-                  name,
+                  name: title,
                   rem: child,
                   itemKey: key,
                   noteKey: existing.key,
@@ -3536,7 +3589,6 @@ export async function computeSyncPlan(
                 // page's own Sync sends the note as it reads.
                 const where = notesHeldBack < HELD_LOG_CAP ? await whereLinked(plugin, ctx, child, built.unresolvedIds) : '';
                 holdNote(shown, heldBackWhy(built) + where, built.unresolvedIds.length ? built.unresolvedIds : [child._id]);
-                if (built.missingBullets) partly.push(`"${shown}"`);
               } else if (built.tooLong) {
                 notesTooLong += 1;
                 log?.log(
@@ -3546,7 +3598,7 @@ export async function computeSyncPlan(
               } else {
                 toPushNotes.push({
                   id: `n:${child._id}`,
-                  name,
+                  name: title,
                   rem: child,
                   itemKey: key,
                   noteKey: existing?.key,
@@ -3583,35 +3635,37 @@ export async function computeSyncPlan(
     // Which page is which paper's must be certain: with several papers under one citation key, or
     // several such pages for a paper without one, the pages are left alone, and no other page is
     // made for those papers (review F9). A paper whose page is inside another one has a page (JX-04). ──
-    const byCitekey = new Map<string, ZoteroItem[]>();
-    for (const item of items) {
-      const ck = item.data.citationKey?.trim();
-      if (ck) byCitekey.set(ck, [...(byCitekey.get(ck) ?? []), item]);
-    }
+    // (Those that the list by tag left out, but the notes came upon inside another page, count as well: MX-08.)
+    for (const page of ctx.papersOnPages.values()) if (!papers.some((known) => known._id === page._id)) papers.push(page);
     const deeper = await pagesDeeper(plugin, itemsDocs, papers);
+    let keysHidden = 0;
     for (const page of [...deeper.inside, ...deeper.unplaced]) {
       const name = await remName(plugin, page);
       const placed = !deeper.unplaced.includes(page);
-      // (One that was tagged, but never got its key, is known by its name, as it is directly under Items.)
-      const key = (await storedKey(page)) || byCitekey.get(name)?.[0].key || '';
+      const key = await paperOf(page, name);
+      // (And of one with a version RemNote only doesn't give the key: whose page it is can't be told then.)
+      const hidden = !key && !!(await readSlotStrict(page, SLOTS.version));
+      if (hidden) keysHidden += 1;
       const twice = keptKeys.has(key);
       if (twice) addSecond(key, page);
       else if (key) inside.add(key);
       if (placed) insidePages.add(page._id);
       else leftAlone += 1;
+      const whose = key ? `this page of paper ${key}` : hidden ? "this page, whose Zotero key RemNote doesn't give," : 'this page, which has no Zotero key,';
       log?.log(
         'plan',
-        `  LEFT ALONE "${name}" — ${
+        `  LEFT ALONE "${await nameToShow(plugin, ctx, page, name)}" — ${
           placed
-            ? `this page of paper ${key || '(no Zotero key)'} is inside ${await documentOf(plugin, ctx, page, true)}, not directly under Zotero › Items`
-            : `RemNote doesn't give what this page of paper ${key || '(no Zotero key)'} stands in, so it can't be told whether that is under Zotero › Items`
-        }${twice ? ', where the paper has another one' : ', so it is not synced, and its paper gets no second one'} (id=${page._id}).`
+            ? `${whose} is inside ${await documentOf(plugin, ctx, page, true)}, not directly under Zotero › Items`
+            : `RemNote doesn't give what ${whose} stands in, so it can't be told whether that is under Zotero › Items`
+        }${twice ? ', where the paper has another one' : `, so it is not synced${key ? ', and its paper gets no second one' : ''}`} (id=${page._id}).`
       );
     }
+    if (keysHidden) untold.push(`RemNote didn't give the Zotero key of ${keysHidden} page(s) synced before, which stand in a folder or another page`);
     const pagesByName = new Map<string, number>();
     for (const { name } of keylessDocs) pagesByName.set(name, (pagesByName.get(name) ?? 0) + 1);
-    for (const { child, name } of keylessDocs) {
-      const shown = name || '(untitled)';
+    for (const { child, name, title } of keylessDocs) {
+      const shown = title || '(untitled)';
       const papers = byCitekey.get(name) ?? [];
       const free = papers.filter((item) => !keptKeys.has(item.key) && !inside.has(item.key));
       if (free.length && (papers.length > 1 || pagesByName.get(name)! > 1)) {
@@ -3627,7 +3681,7 @@ export async function computeSyncPlan(
             } settles it (id=${child._id}).`
           );
       } else if (free.length) {
-        toMatch.push({ id: `m:${child._id}`, name, rem: child, item: free[0] });
+        toMatch.push({ id: `m:${child._id}`, name: title, rem: child, item: free[0] });
         if (listed < LOG_LIST_CAP)
           log?.log(
             'plan',
@@ -3635,7 +3689,8 @@ export async function computeSyncPlan(
           );
       } else {
         abstracts.set(child._id, papers[0]?.data.abstractNote ?? '');
-        toDelete.push({ id: `d:${child._id}`, name, reason: 'no-key', rem: child, key: '', mark: '', ...(papers.length ? { twin: true } : {}) });
+        for (const item of papers) addSecond(item.key, child); // (its tags may be of that paper: MX-09)
+        toDelete.push({ id: `d:${child._id}`, name: title, reason: 'no-key', rem: child, key: '', mark: '', ...(papers.length ? { twin: true } : {}) });
       }
       listed += 1;
     }
@@ -3643,8 +3698,6 @@ export async function computeSyncPlan(
     if (children.length > LOG_LIST_CAP)
       log?.log('plan', `  … (${children.length - LOG_LIST_CAP} more children not individually listed)`);
   }
-
-  const tags = await compareTags(plugin, ctx, tagged, second, log);
 
   const matchedKeys = new Set(toMatch.map((m) => m.item.key));
   let toCreate: CreateEntry[] = [];
@@ -3748,9 +3801,13 @@ export async function computeSyncPlan(
       const papers = await papersAmong(under);
       if (papers.length) {
         // (It is spoken of with the pages in it. RemNote may have named one only now.)
-        for (const key of await Promise.all(papers.map(storedKey))) if (zoteroKeys.has(key) && !keptKeys.has(key)) inside.add(key);
-        for (const page of papers) insidePages.add(page._id);
-        const names = await Promise.all(papers.slice(0, 3).map(async (p) => quoted(await remName(plugin, p))));
+        for (const page of papers) {
+          const key = await paperOf(page, await remName(plugin, page));
+          if (keptKeys.has(key)) addSecond(key, page);
+          else if (zoteroKeys.has(key)) inside.add(key);
+          insidePages.add(page._id);
+        }
+        const names = await Promise.all(papers.slice(0, 3).map(async (p) => quoted(await nameToShow(plugin, ctx, p, await remName(plugin, p)))));
         log?.log(
           'plan',
           `  LEFT ALONE ${shown} — it holds the page${papers.length === 1 ? '' : 's'} of ${papers.length} paper(s): ${names.join(', ')}${papers.length > 3 ? ' and more' : ''}. Move ${papers.length === 1 ? 'it' : 'them'} directly under Zotero › Items to have ${papers.length === 1 ? 'it' : 'them'} synced ${at}.`
@@ -3763,7 +3820,12 @@ export async function computeSyncPlan(
       entry.holds = await ownBullets(plugin, entry.rem, under, abstracts.get(entry.rem._id) ?? '');
       entry.back = saysAnything(entry.rem.backText);
       // (One that Remzot was just making when it was cut short has a paper's name by now, or none.)
-      entry.loose = entry.reason === 'no-key' && (isPortal(entry.rem) || (saysAnything(entry.rem.text) && !namesGiven.has(entry.name) && !(await entry.rem.isDocument())));
+      if (entry.reason === 'no-key')
+        entry.loose = isPortal(entry.rem)
+          ? 'a portal'
+          : saysAnything(entry.rem.text) && !namesGiven.has(entry.name) && !(await entry.rem.isDocument())
+          ? 'a bullet'
+          : undefined;
       entry.lost = whole.lost.length;
       if (entry.lost && entry.reason === 'no-key') partly.push(shown);
       finalDelete.push(entry);
@@ -3773,7 +3835,7 @@ export async function computeSyncPlan(
         ? `key ${entry.key} no longer in Zotero`
         : `no Zotero key stored${entry.twin ? ', and the paper with this citation key has a page already' : ''}`;
       const kept = [
-        entry.loose && 'it is a bullet, not a page',
+        entry.loose && `it is ${entry.loose}, not a page`,
         entry.holds && 'it has bullets on it',
         entry.back && 'it has a text on its back',
         entry.lost && `RemNote names ${entry.lost} more on it, but doesn't give them (${whole.lost.slice(0, 3).join(', ')}${entry.lost > 3 ? ', …' : ''})`,
@@ -3801,6 +3863,8 @@ export async function computeSyncPlan(
   }
   const pagesUntold = untold.join('; ') || undefined;
   ctx.pagesUntold = !!pagesUntold;
+  // (Only now: a second page of a paper may have been found just before, in a folder.)
+  const tags = await compareTags(plugin, ctx, tagged, second, log);
   if (pagesUntold) log?.log('plan', `SAFETY GUARD: ${pagesUntold}. So a paper may have a page that wasn't seen: creations and matches are left unticked, and so are pushes that take a tag away.`);
 
   // What is left over in the lookup documents. Zotero's list has to be the whole one, or a name would only seem to be gone.
@@ -3846,7 +3910,7 @@ export async function computeSyncPlan(
   if (notesHeldBack) {
     log?.log(
       'plan',
-      `${notesHeldBack} note(s) held back — part of the doc could not be read: RemNote is still loading, or a link points at a rem that is gone. If it stays so: where a link is in the way, mend it or take it out, or press Sync twice on the paper's page, which sends its note as it reads; where a part of the doc did not come back, open that page in RemNote and sync again.`
+      `${notesHeldBack} note(s) held back — part of the doc could not be read: RemNote is still loading, or a link points at a rem that is gone. If it stays so: where a link is in the way, mend it or take it out, or press Sync twice on the paper's page, which sends its note as it reads; where a part of the doc did not come back, restart RemNote (it looks for a bullet on the disk only once) and sync again.`
     );
   }
   if (looksUntold)
@@ -4713,15 +4777,54 @@ export async function applySyncPlan(
   // told so already and the row was ticked by hand.
   let unlisted: ReadonlyMap<string, PluginRem> = new Map();
   let notSaid = '';
+  let itemsNow: PluginRem[] = [];
   if (selection.toCreate.length > 0 || selection.toMatch.some((e) => !e.resume)) {
     try {
+      itemsNow = await findItemsDocs(plugin);
       unlisted = await unlistedPages(plugin, !!ctx.keptPages);
     } catch (err) {
       if (!ctx.pagesUntold) notSaid = `it can't be told whether this paper has a page already — ${errMsg(err)}; run "Get from Zotero" again`;
     }
   }
-  const mayHavePage = (key: string, but?: PluginRem): string =>
-    notSaid || (unlisted.has(key) && unlisted.get(key)?._id !== but?._id ? 'a page for this paper has turned up since the preview; run "Get from Zotero" again' : '');
+  // And those that have come into Items since the preview, or were left out of the list it read (review F6, MX-10). Looked for
+  // before each paper: a hundred take minutes, and ＋Add may make one of them meanwhile (FX-09). One that it saw without a key may
+  // be one that ＋Add was just making: its key is read again once the page has changed (GX-07).
+  const known = new Set(ctx.seenPages);
+  const keysNow = new Set<string>();
+  const namesNow = new Set<string>();
+  const lookAgain = async (): Promise<void> => {
+    namesNow.clear();
+    for (const doc of itemsNow)
+      for (const page of await doc.getChildrenRem()) {
+        const dateThen = ctx.keylessPages?.get(page._id);
+        if (known.has(page._id) && (dateThen === undefined || dateThen === page.updatedAt)) continue;
+        const key = await storedKey(page);
+        if (!key) {
+          // It may still get its key: read again next time. (A name that the preview saw was judged there.)
+          if (dateThen === undefined) namesNow.add(await remName(plugin, page));
+          continue;
+        }
+        ctx.keylessPages?.delete(page._id);
+        known.add(page._id);
+        keysNow.add(key);
+      }
+  };
+  // RemNote leaves out of a list any rem whose read failed, so it is asked by name as well (review G-12).
+  const byName = async (name: string): Promise<boolean> => {
+    for (const doc of itemsNow) {
+      const page = await plugin.rem.findByName([name], doc._id);
+      if (page?.parent === doc._id && !known.has(page._id) && !(await isStructuralRem(page))) return true;
+    }
+    return false;
+  };
+  /** Why this paper gets no page now, neither a new one nor `but`: it has one, or may have. '' when none is found. */
+  const hasPage = async (key: string, name: string, but?: PluginRem): Promise<string> => {
+    if (notSaid) return notSaid;
+    await lookAgain();
+    return (unlisted.has(key) && unlisted.get(key)?._id !== but?._id) || keysNow.has(key) || namesNow.has(name) || (await byName(name))
+      ? 'a page for this paper has turned up since the preview; run "Get from Zotero" again'
+      : '';
+  };
   if (selection.toMatch.length > 0) {
     // `powerup` is verified non-null by the precondition at the top of applySyncPlan.
     for (const entry of selection.toMatch) {
@@ -4729,7 +4832,7 @@ export async function applySyncPlan(
       try {
         // Still that page, with that name and no other key by now (review F8, R-019).
         await asPreviewed(entry.rem, entry.resume ? entry.item.key : '');
-        const why = entry.resume ? '' : mayHavePage(entry.item.key, entry.rem);
+        const why = entry.resume ? '' : await hasPage(entry.item.key, displayName(entry.item).trim(), entry.rem);
         if (why) throw new Error(why);
         // The same steps as a create, Incremental Everything enrolment included (mo, 2026-11-05).
         countStatusTag(await finishItemDoc(plugin, ctx, entry.rem, entry.item, powerup, syncedAt, log));
@@ -4755,51 +4858,16 @@ export async function applySyncPlan(
   if (selection.toCreate.length > 0) {
     const parent = await ensureItemsParent(plugin);
     log?.log('apply', `"Zotero / Items" parent ready (id=${parent._id}).`);
-    // Pages the preview didn't see: made since, or left out of the list it read. No paper gets a second one (review F6).
-    // Looked for before each paper: a hundred take minutes, and ＋Add may make one of them meanwhile (FX-09). One that it saw
-    // without a key may be one that ＋Add was just making: its key is read again once the page has changed (GX-07).
-    const itemsNow = await findItemsDocs(plugin);
-    const known = new Set(ctx.seenPages);
-    const keysNow = new Set<string>();
-    const namesNow = new Set<string>();
-    const lookAgain = async (): Promise<void> => {
-      namesNow.clear();
-      for (const doc of itemsNow)
-        for (const page of await doc.getChildrenRem()) {
-          const dateThen = ctx.keylessPages?.get(page._id);
-          if (known.has(page._id) && (dateThen === undefined || dateThen === page.updatedAt)) continue;
-          const key = await storedKey(page);
-          if (!key) {
-            // It may still get its key: read again next time. (A name that the preview saw was judged there.)
-            if (dateThen === undefined) namesNow.add(await remName(plugin, page));
-            continue;
-          }
-          ctx.keylessPages?.delete(page._id);
-          known.add(page._id);
-          keysNow.add(key);
-        }
-    };
+    itemsNow = await findItemsDocs(plugin);
     // `powerup` is verified non-null by the precondition at the top of applySyncPlan.
 
     // Successful creations are summarized (not logged per-item) to keep large runs readable;
     // every failure is logged individually.
-    // RemNote leaves out of a list any rem whose read failed, so it is asked by name as well (review G-12).
-    const byName = async (name: string): Promise<boolean> => {
-      for (const doc of itemsNow) {
-        const page = await plugin.rem.findByName([name], doc._id);
-        if (page?.parent === doc._id && !known.has(page._id) && !(await isStructuralRem(page))) return true;
-      }
-      return false;
-    };
     for (const entry of selection.toCreate) {
       let ok = true;
       try {
-        await lookAgain();
-        const wanted = entry.item.data.citationKey?.trim() || entry.name;
-        const why = mayHavePage(entry.key);
+        const why = await hasPage(entry.key, displayName(entry.item).trim());
         if (why) throw new Error(why);
-        if (keysNow.has(entry.key) || namesNow.has(wanted) || (await byName(wanted)))
-          throw new Error('a page for this paper has turned up since the preview; run "Get from Zotero" again');
         // entry.name === displayName(entry.item) and entry.key === entry.item.key (computeSyncPlan),
         // so the shared createItemDoc reproduces the previous inline create exactly.
         const { statusTag } = await createItemDoc(plugin, ctx, entry.item, parent, powerup, syncedAt, log);
@@ -4904,7 +4972,7 @@ export async function syncSingleItem(
   log?: SyncLog
 ): Promise<SingleSyncResult> {
   log?.section('Sync single item');
-  const name = await remName(plugin, rem);
+  const name = await nameToShow(plugin, ctx, rem, await remName(plugin, rem));
   const key = await storedKey(rem);
   if (!key) {
     log?.log('apply', `"${name}": no Zotero key stored — cannot sync.`);
@@ -5035,14 +5103,14 @@ async function syncPage(
   let tagsHeldWhy = !desired.ok ? desired.why : unresolvedHold(desired, currentTags) ?? '';
   if (desired.ok && !tagsHeldWhy) {
     // The library sync leaves such a row unticked. Here the first press asks, and a second one goes ahead.
-    const beside = (await tagsBeside(plugin, ctx, tagsNotIn(desired.tags, currentTags), others)).sort();
-    const what = JSON.stringify(beside);
+    const waits = await tagsBeside(plugin, ctx, tagsNotIn(desired.tags, currentTags), others);
+    const what = JSON.stringify([...(waits.beside ?? [])].sort());
     const asked = askedOnPage.get(`${rem._id} tags`);
     askedOnPage.delete(`${rem._id} tags`);
-    if (beside.length && !(asked?.what === what && Date.now() - asked.at < ASKED_MS)) {
+    if (waits.beside && !(asked?.what === what && Date.now() - asked.at < ASKED_MS)) {
       askedOnPage.set(`${rem._id} tags`, { what, at: Date.now() });
-      const it = beside.length === 1 ? 'it' : 'them';
-      tagsHeldWhy = `a second page of this paper has ${beside.join(', ')}: to keep ${it} in Zotero, add ${it} to this page, too. Pressed again, Sync takes ${it} off the paper there`;
+      const it = waits.beside.length === 1 ? 'it' : 'them';
+      tagsHeldWhy = `${besideWhy(waits)}: to keep ${it} in Zotero, add ${it} to this page, too. Pressed again, Sync takes ${it} off the paper there`;
     }
   }
   const unread = desired.ok && !tagsHeldWhy ? desired.unresolved.length : 0;
@@ -5092,7 +5160,7 @@ async function syncPage(
     askedOnPage.delete(rem._id);
     if (!canGo) {
       notesProblem = `held back the notes: ${why[0]}. ${
-        onlyLinks ? 'There is nothing else on the page to send: if it stays so, mend that link or take it out' : 'Try again in a minute'
+        onlyLinks ? 'There is nothing else on the page to send: if it stays so, mend that link or take it out' : 'Try again in a minute; if it stays so, restart RemNote'
       }`;
     } else if (built?.tooLong) {
       notesProblem = `did not send the notes (${built.html.length} characters are too many for a Zotero note)`;
@@ -5110,7 +5178,7 @@ async function syncPage(
       }`;
     } else if (toSend && !existing && (mayRead = await mayReadNotes(plugin, log)) !== true) {
       notesProblem = `did not send the notes: ${
-        mayRead === false ? NOTES_BARRED : "Zotero didn't say whether the key in the settings may see notes, so there may be one of this page's already. Try again in a moment"
+        mayRead === false ? NOTES_BARRED : "Zotero didn't say whether the key in the settings may see notes, so there may be one of this page's already. Try again in a moment; if it stays so, Remzot: Open Zotero Sync offers to send them"
       }`;
     } else if (toSend) {
       if (existing) await pushNoteHtml(plugin, existing.key, existing.version, toSend, log);

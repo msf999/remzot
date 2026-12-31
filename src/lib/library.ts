@@ -11,7 +11,7 @@
  */
 import type { PluginRem, RNPlugin, RichTextInterface } from '@remnote/plugin-sdk';
 import { HIERARCHY, SLOTS, ZOTERO_ITEM_POWERUP } from './consts';
-import { aMomentLater, safeRichTextToString } from './notes';
+import { aMomentLater, askTwice, safeRichTextToString } from './notes';
 
 /** A DOI without the ways it is written around it ("https://doi.org/…", "doi.org/…", "doi: …"), its case kept. */
 export function bareDoi(raw: string | undefined | null): string {
@@ -113,25 +113,22 @@ export async function pagesDeeper(
 
 /**
  * What these rems name among their children, though no list had it (`seen`). RemNote leaves out of a list any rem whose read
- * failed, without a word, but still names it here (for a rem that it has loaded; else it names none). `found`: those it gives
- * when it is asked for them, and that still stand there; `lost`: the ids of those it doesn't give, also not a moment later.
+ * failed, without a word, but still names it here. `found`: those it gives when it is asked for them, and that still stand
+ * there; `lost`: the ids of those it doesn't give, also not a moment later. To be asked after the lists: a rem names its
+ * children only once RemNote has loaded it, in a fresh session by their reading (R-062). So the rems are asked for anew.
  */
 export async function namedOnly(
   plugin: RNPlugin,
   parents: PluginRem[],
   seen: ReadonlySet<string>
 ): Promise<{ found: PluginRem[]; lost: string[] }> {
-  const named = [...new Set(parents.flatMap((rem) => (rem.children as string[] | undefined) ?? []))].filter((id) => !seen.has(id));
-  const there = new Map<string, PluginRem>();
-  const left = (): string[] => named.filter((id) => !there.has(id));
-  const ask = async (): Promise<void> => {
-    for (const rem of (await plugin.rem.findMany(left())) ?? []) if (rem) there.set(rem._id, rem);
-  };
-  if (named.length) await ask();
-  if (left().length && (await aMomentLater(plugin, left()))) await ask();
+  const now = new Map(((await plugin.rem.findMany(parents.map((rem) => rem._id))) ?? []).map((rem) => [rem?._id, rem]));
+  const names = parents.flatMap((rem) => ((now.get(rem._id) ?? rem).children as string[] | undefined) ?? []);
+  const named = [...new Set(names)].filter((id) => !seen.has(id));
+  const there = await askTwice(plugin, named);
   const ids = new Set(parents.map((rem) => rem._id));
   // (Only those that still stand there: the list is a cache, and may name one that was moved since.)
-  return { found: [...there.values()].filter((rem) => ids.has(rem.parent ?? '')), lost: left() };
+  return { found: [...there.values()].filter((rem) => ids.has(rem.parent ?? '')), lost: named.filter((id) => !there.has(id)) };
 }
 
 /**
@@ -155,11 +152,25 @@ export async function unlistedPages(plugin: RNPlugin, some: boolean): Promise<Ma
   return out;
 }
 
-/** The Zotero key on each of these rems, '' for none. */
-export async function keysOf(rems: PluginRem[]): Promise<string[]> {
+/**
+ * The Zotero key on each of these rems, '' for none. Throws when one has a version but no key: a page gets its version last, so
+ * RemNote only doesn't give that key, and whose page it is can't be told (MX-08).
+ */
+async function keysOf(rems: PluginRem[]): Promise<string[]> {
+  const read = async (rem: PluginRem, slot: string): Promise<string> => ((await rem.getPowerupProperty(ZOTERO_ITEM_POWERUP, slot)) ?? '').trim();
   const out: string[] = [];
+  let notGiven = 0;
   for (let i = 0; i < rems.length; i += 100)
-    out.push(...(await Promise.all(rems.slice(i, i + 100).map(async (rem) => ((await rem.getPowerupProperty(ZOTERO_ITEM_POWERUP, SLOTS.key)) ?? '').trim()))));
+    out.push(
+      ...(await Promise.all(
+        rems.slice(i, i + 100).map(async (rem) => {
+          const key = await read(rem, SLOTS.key);
+          if (!key && (await read(rem, SLOTS.version))) notGiven += 1;
+          return key;
+        })
+      ))
+    );
+  if (notGiven) throw new Error(`RemNote doesn't give the Zotero key of ${notGiven} page(s) synced before`);
   return out;
 }
 
@@ -168,6 +179,8 @@ export async function keysOf(rems: PluginRem[]): Promise<string[]> {
  * keeps up for the paper instead of this one (review G-19): the oldest of those directly in Items, else the oldest of those
  * deeper in it. A page elsewhere counts only when there is no other. Asked anew, in both ways that RemNote has, and throws when
  * it doesn't say: a page taken for the only one sends its tags and its note to Zotero over those of the paper's own (JX-05).
+ * One without a key that has this page's name was never finished, or was made by hand: it is among the others, for its tags may
+ * be of this paper (MX-09), but never the first.
  */
 export async function pagesBeside(
   plugin: RNPlugin,
@@ -185,13 +198,16 @@ export async function pagesBeside(
   for (const rem of found) all.set(rem._id, rem);
   const rems = [...all.values()];
   const keys = await keysOf(rems);
-  const same = rems.filter((rem, i) => keys[i] === key || rem._id === page._id);
+  const name = (await textOf(plugin, page.text)).trim();
+  const names = await Promise.all(rems.map(async (rem, i) => (keys[i] || !name ? '' : (await textOf(plugin, rem.text)).trim())));
+  const mine = rems.filter((rem, i) => keys[i] === key || rem._id === page._id);
+  const same = [...mine, ...rems.filter((rem, i) => names[i] === name && !mine.includes(rem))];
   if (same.length < 2) return { others: [] };
   const { inside, unplaced } = await pagesDeeper(plugin, docs, same);
   const rank = (rem: PluginRem): number => (docs.some((doc) => doc._id === rem.parent) ? 0 : inside.some((r) => r._id === rem._id) ? 1 : 2);
-  const [first] = same.sort((a, b) => rank(a) - rank(b) || byAge(a, b));
+  const [first] = mine.sort((a, b) => rank(a) - rank(b) || byAge(a, b));
   // (One directly in Items comes before all others, wherever they stand.)
-  if (unplaced.length && rank(first) > 0) throw new Error("RemNote doesn't say where the paper's pages stand");
+  if (mine.some((rem) => unplaced.includes(rem)) && rank(first) > 0) throw new Error("RemNote doesn't say where the paper's pages stand");
   const others = same.filter((rem) => rem._id !== page._id && (rank(rem) < 2 || unplaced.includes(rem)));
   return { ...(first._id === page._id || rank(first) === 2 ? {} : { first }), others };
 }

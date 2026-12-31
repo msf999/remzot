@@ -15,6 +15,7 @@
  * the note means no new powerup slot (slots are permanent -- see the Gotchas in CLAUDE.md).
  */
 import { PORTAL_TYPE, RNPlugin, RichTextInterface, RemType } from '@remnote/plugin-sdk';
+import { ZOTERO_ITEM_POWERUP } from './consts';
 import { texForZotero } from './tex';
 
 /** A Rem handle. The SDK exports the single-Rem type as PluginRem (the class is RemObject). */
@@ -105,7 +106,8 @@ const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"'
 /**
  * The line that is a note's title: the first one outside every list and quote that begins with a link to RemNote. As Remzot
  * writes a note, that is its first line, also when it has no link (the id of the knowledge base couldn't be told). In a note
- * that Zotero's editor has saved, the user may have taken the title out: what stands first there is theirs (JX-13).
+ * that Zotero's editor has saved, the user may have taken the title out: what stands first there is theirs (JX-13), and a title
+ * without a link counts as a line, too.
  */
 const titleOf = (html: string): string => {
   let depth = 0;
@@ -119,7 +121,7 @@ const titleOf = (html: string): string => {
 /**
  * What a note of Remzot's says, line by line, as plain text: without its title, its list of "Referenced by", its mark, and
  * RemNote's hidden References portal, which notes written before 2026-11-05 have (R-031). What the user wrote in Zotero
- * counts wherever it stands, below that list and right behind the mark as well: there one who writes at the end of a note
+ * counts wherever else it stands, below that list and right behind the mark as well: there one who writes at the end of a note
  * writes. A picture counts like a word (JX-07).
  */
 export const noteLines = (noteHtml: string): string[] => {
@@ -230,7 +232,7 @@ const RN_HIGHLIGHT_CSS = ['#ffe5e9', '#ffe8dd', '#fff8d9', '#d1ffee', '#f6ebff',
 const RN_TEXT_CSS = ['#e6193f', '#ff8d1f', '#ffc002', '#00b16f', '#9b52ff', '#4b73ff', '#787891', '#a52a2a', '#ff0eb0'];
 /** RemNote draws a rem's tags as grey chips beside it. */
 const TAG_CHIP_CSS = '#eceef4';
-const chip = (html: string): string => `<span style="background-color: ${TAG_CHIP_CSS}">${html}</span>`;
+const chip = (html: string): string => around(html, `<span style="background-color: ${TAG_CHIP_CSS}">`, '</span>');
 
 /** A RemNote colour — palette number, colour name or CSS colour — as CSS; undefined if there is none. */
 export const remnoteColour = (v: unknown, palette: string[]): string | undefined => {
@@ -307,6 +309,8 @@ export interface CollectOptions extends HtmlOptions {
   prepare?: (bullets: AnyRem[]) => Promise<void>;
   /** Whether RemNote hides this rem as private: for the page itself, for what a portal shows, and for what stands under a property's row. (Of any other bullet on the page the walk knows.) */
   secret?: (rem: AnyRem) => Promise<boolean>;
+  /** Called for the page of a paper that stands in this one. */
+  paper?: (rem: AnyRem) => void;
   /** Called when a question about how a bullet looks failed, and was taken for a no. */
   unsure?: () => void;
   /**
@@ -317,6 +321,7 @@ export interface CollectOptions extends HtmlOptions {
   missing?: (remId: string) => void;
 }
 
+const isLink = (el: any): boolean => el?.i === 'q' && !!el._id;
 const isAliased = (el: any): boolean => typeof el.aliasId === 'string' && !!el.aliasId && el.aliasId !== el._id;
 
 /** A reference as RemNote shows it: its alias when it carries one, else the target's name. */
@@ -469,18 +474,27 @@ const plainNameText = (rt: RichTextInterface): string =>
  * `toStringAsync`, which plugins don't get, loads them first in the same way.
  *
  * Returns the rems it did hand over, and those it didn't: each of these leaves a hole in the text ("Phase " for "Phase ‹A›"),
- * except behind a reference marked as deleted, which has no text any more. Never throws.
+ * except behind a reference marked as deleted, which has no text any more. And `links`: those in the text, and in the names
+ * that they stand for, at whatever depth. Never throws.
  */
-async function loadReferences(plugin: RNPlugin, rt: RichTextInterface): Promise<{ missing: string[]; there: Map<string, AnyRem> }> {
-  const refs = (t: RichTextInterface | undefined): any[] =>
-    ((Array.isArray(t) ? t : []) as any[]).filter((el) => el?.i === 'q' && el._id);
+interface Loaded {
+  missing: string[];
+  there: Map<string, AnyRem>;
+  links: any[];
+}
+async function loadReferences(plugin: RNPlugin, rt: RichTextInterface): Promise<Loaded> {
+  const refs = (t: RichTextInterface | undefined): any[] => ((Array.isArray(t) ? t : []) as any[]).filter(isLink);
   const asked = new Set<string>();
   const there = new Map<string, AnyRem>();
   try {
     let ids = refs(rt).map((el) => el._id as string);
     while (ids.length) {
       ids.forEach((id) => asked.add(id));
-      const found = ((await plugin.rem.findMany([...new Set(ids)])) ?? []).filter((r) => r?._id);
+      // (Refused: one by one, so that only what RemNote refuses is missing, not all that stands beside it.)
+      const once = [...new Set(ids)];
+      const found = ((await plugin.rem.findMany(once).catch(() => Promise.all(once.map((id) => swallow(plugin.rem.findOne(id), undefined))))) ?? []).filter(
+        (r): r is AnyRem => !!r?._id
+      );
       found.forEach((r) => there.set(r._id, r));
       ids = found.flatMap((r) => [...refs(r.text), ...refs(r.backText)]).map((el) => el._id as string).filter((id) => !asked.has(id));
     }
@@ -489,8 +503,10 @@ async function loadReferences(plugin: RNPlugin, rt: RichTextInterface): Promise<
   }
   const seen = new Set<string>();
   const missing: string[] = [];
+  const links: any[] = [];
   const check = (t: RichTextInterface | undefined): void =>
     refs(t).forEach((el) => {
+      links.push(el);
       if (seen.has(el._id)) return;
       seen.add(el._id);
       const rem = there.get(el._id);
@@ -498,7 +514,19 @@ async function loadReferences(plugin: RNPlugin, rt: RichTextInterface): Promise<
       else if (deletedRefText(el) === undefined) missing.push(el._id);
     });
   check(rt);
-  return { missing, there };
+  return { missing, there, links };
+}
+
+/** These rems, by their ids; those that don't come are asked for once more a moment later. Throws when RemNote refuses. */
+export async function askTwice(plugin: RNPlugin, ids: string[]): Promise<Map<string, AnyRem>> {
+  const there = new Map<string, AnyRem>();
+  const left = (): string[] => ids.filter((id) => !there.has(id));
+  const ask = async (): Promise<void> => {
+    for (const rem of (await plugin.rem.findMany(left())) ?? []) if (rem) there.set(rem._id, rem);
+  };
+  if (ids.length) await ask();
+  if (left().length && (await aMomentLater(plugin, left()))) await ask();
+  return there;
 }
 
 /** When these rems were last waited for (`aMomentLater`). */
@@ -560,47 +588,85 @@ export interface TextRead {
   missing: string[];
 }
 
+type Hides = (rem: AnyRem) => Promise<boolean>;
+
+/** The aliases of a rem that a link may show: with their ids the one it names, but RemNote 1.30.6 gives them without. */
+const aliasesOf = async (el: any, rem: AnyRem): Promise<AnyRem[]> =>
+  ((await rem.getAliases()) ?? []).filter((alias: AnyRem) => alias?.text && (!alias._id || alias._id === el.aliasId));
+const holdsLink = (rem: AnyRem): boolean => rem.text.some(isLink);
+
+/**
+ * What a link with an alias shows in the place of the name, with a lock for what is private in it: an alias can hold links, too
+ * (live, 2026-12-31). '' when that alias is there no more: RemNote writes the name then, with all that is private in it. Or when
+ * it can't be told from another one that holds links. `above`: the names that the link stands in.
+ */
+export const readAlias = async (plugin: RNPlugin, el: any, rem: AnyRem, hides: Hides, above: string[] = []): Promise<string> => {
+  const says = await hostText(plugin, [{ i: 'q', _id: el._id, aliasId: el.aliasId } as any]);
+  if (!says.trim() || says === (await hostText(plugin, [{ i: 'q', _id: el._id } as any]))) return '';
+  const aliases = await aliasesOf(el, rem);
+  for (const alias of aliases)
+    if (alias._id || (await hostText(plugin, alias.text)) === says)
+      return holdsLink(alias) ? (await readRichText(plugin, alias.text, hides, [...above, el._id])).text : says;
+  return aliases.some(holdsLink) ? '' : says;
+};
+
+/** So deep RemNote writes names into names: a name, one in it, and one in that. (Live and in its code, 2026-12-31; 1.30.6 has no end.) */
+const NAMES_DEEP = 3;
+
 /**
  * A text with a lock in the place of each link to a rem that is hidden (`hides`), also in the names that its links stand for, at
- * whatever depth: RemNote draws a name like that, but its `toString` writes all of it out (JX-01). Null when nothing in it is
- * hidden: then the text is what RemNote says. `there`: the rems it points at; `above`: those it is part of the name of.
+ * whatever depth: RemNote draws a name like that, but its `toString` writes all of it out (JX-01). Null when `toString` can be
+ * left to it: nothing in it is hidden, all of it was given (what wasn't, RemNote may have in memory all the same, and write out:
+ * MX-05), and no link shows more than a name, such as the back of a card. Else the names are put together here, as RemNote does
+ * it: `NAMES_DEEP`, and with nothing in the place of a name inside itself, so that names which link to each other come to an end
+ * (MX-01, MX-02). `within`: the names that the text itself stands in.
  */
 const veiled = async (
   plugin: RNPlugin,
   rt: RichTextInterface,
-  there: Map<string, AnyRem>,
-  hides: (rem: AnyRem) => Promise<boolean>,
-  above: string[] = []
+  { there, links }: Loaded,
+  hides: Hides,
+  within: string[]
 ): Promise<string | null> => {
-  const parts = await Promise.all(
-    (rt as any[]).map(async (el): Promise<string | null> => {
-      const rem = el?.i === 'q' && !above.includes(el._id) ? there.get(el._id) : undefined;
-      if (!rem) return null;
-      if (await hides(rem)) return PRIVATE;
-      const name = await veiled(plugin, rem.text ?? [], there, hides, [...above, el._id]);
-      if (name === null || !isAliased(el)) return name;
-      // An alias stands for the name; for one that is there no more RemNote reads the name.
-      const says = await hostText(plugin, [el]);
-      return says && says !== (await hostText(plugin, rem.text ?? [])) ? says : name;
+  const hidden = new Set<string>();
+  let open = !within.length;
+  await Promise.all(
+    links.map(async (el) => {
+      const rem = there.get(el._id);
+      if (rem && (await hides(rem))) hidden.add(el._id);
+      if (!rem || hidden.has(el._id) || el.content || el.showFullName || (isAliased(el) && (await aliasesOf(el, rem)).some(holdsLink))) open = false;
     })
   );
-  if (parts.every((part) => part === null)) return null;
-  return (await Promise.all(rt.map(async (el, i) => parts[i] ?? (typeof el === 'string' ? el : hostText(plugin, [el]))))).join('');
+  if (open) return null;
+  const write = async (text: RichTextInterface, above: string[]): Promise<string> =>
+    (
+      await Promise.all(
+        (text as any[]).map(async (el) => {
+          if (!isLink(el)) return typeof el === 'string' ? el : hostText(plugin, [el]);
+          const rem = above.length < NAMES_DEEP && !above.includes(el._id) ? there.get(el._id) : undefined;
+          if (!rem) return '';
+          if (hidden.has(el._id)) return PRIVATE;
+          return (isAliased(el) && (await readAlias(plugin, el, rem, hides, above))) || write(rem.text ?? [], [...above, el._id]);
+        })
+      )
+    ).join('');
+  return write(rt, within);
 };
 
 /**
  * The same, but what isn't there is asked for once more a moment later, and what still isn't is told. With `hides`, what is
- * hidden in it is a lock (`veiled`). Never throws, unless `hides` does.
+ * hidden in it is a lock (`veiled`). Never throws, unless `hides` does, or RemNote refuses to give an alias then.
  */
 export const readRichText = async (
   plugin: RNPlugin,
   rt: RichTextInterface | undefined,
-  hides?: (rem: AnyRem) => Promise<boolean>
+  hides?: Hides,
+  within: string[] = []
 ): Promise<TextRead> => {
   if (!rt || !Array.isArray(rt)) return { text: '', missing: [] };
   let read = await loadReferences(plugin, rt);
   if (read.missing.length && (await aMomentLater(plugin, read.missing))) read = await loadReferences(plugin, rt);
-  const text = (hides && (await veiled(plugin, rt, read.there, hides))) ?? (await hostText(plugin, rt));
+  const text = (hides && (await veiled(plugin, rt, read, hides, within))) ?? (await hostText(plugin, rt));
   return { text, missing: read.missing };
 };
 
@@ -634,9 +700,12 @@ const around = (html: string, open: string, close: string): string =>
     .map((part, i) => (i % 2 || !part.trim() ? part : `${open}${part}${close}`))
     .join('');
 
-/** A text without references as RemNote's `richText.toString` reads it: a formula's LaTeX, a picture's title or address. */
-const asRead = (rt: RichTextInterface): string =>
-  (rt as any[]).map((el) => (typeof el === 'string' ? el : el?.text ?? el?.title ?? el?.url ?? '')).join('').trim();
+/** A text without references as RemNote's `richText.toString` reads it: a formula's LaTeX, a picture's address (live, 2026-12-31). */
+export const asRead = (rt: RichTextInterface): string =>
+  (rt as any[])
+    .map((el) => (typeof el === 'string' ? el : el?.i === 'i' ? resolveRemnoteFileUrl(el.url ?? '') : el?.text ?? el?.title ?? el?.url ?? ''))
+    .join('')
+    .trim();
 
 /** A formula or a stretch of text in the colours RemNote gives it. */
 const coloured = (el: any, html: string): string => {
@@ -874,8 +943,8 @@ interface Look {
   way?: string;
   /** Those of RemNote's own marks that it shows as chips (`CHIPS`). */
   marks: string[];
-  /** What is to be edited later. */
-  later: string;
+  /** What is to be edited later: a text like any other, so it can hold links (live, 2026-12-31). */
+  later?: RichTextInterface;
   highlight?: string;
   /** A highlight of a PDF: RemNote puts a pin before it, which opens the PDF there. */
   pinned: boolean;
@@ -978,11 +1047,16 @@ export const collectBody = async (
     for (const r of all)
       if (r?._id && typeof r.parent === 'string' && r.parent !== doc._id && !byId.has(r.parent)) opts.missing?.(r.parent);
   }
-  for (const id of Array.isArray(doc.children) ? (doc.children as string[]) : []) {
-    if (childIds.has(id) || byId.has(id)) continue;
-    // Only a rem that is still the doc's child counts: the list is a cache, and may name one since moved.
-    const r = await swallow(Promise.resolve(plugin.rem.findOne(id)), undefined as AnyRem);
-    if (r?.parent === doc._id && !(await isPropertyRem(r))) opts.missing?.(id);
+  // What the page names, or the row of a property on it (MX-06), and neither read returned: missing if it still stands here, and
+  // also if RemNote doesn't give it at all, asked twice (K-4). Until then such a line went missing from the note without a word.
+  // (One that was moved since the page was read is given with its new place; one that was deleted isn't named any more, live,
+  // 2026-12-30.)
+  const holders = [doc, ...children.filter((_, i) => rows[i]).map((row) => byId.get(row._id) ?? row)];
+  const named = [...new Set(holders.flatMap((rem) => (rem.children as string[] | undefined) ?? []))].filter((id) => !childIds.has(id) && !byId.has(id));
+  const given = await swallow(askTwice(plugin, named), new Map<string, AnyRem>());
+  for (const id of named) {
+    const r = given.get(id);
+    if (!r || (holders.some((rem) => rem._id === r.parent) && !(await isPropertyRem(r)))) opts.missing?.(id);
   }
   if (!roots.length) return [];
 
@@ -1057,7 +1131,7 @@ export const collectBody = async (
       ask<boolean>(() => rem.isCode?.(), false),
       hasContent(rem.text) || hasContent(rem.backText) ? false : has(POWERUP.DIVIDER),
       Promise.all(Object.entries(CHIPS).map(async ([mark, label]) => ((await has(mark)) ? [label] : []))),
-      ask<string>(() => rem.getPowerupProperty?.(POWERUP.EDIT_LATER, 'Message'), ''),
+      ask<RichTextInterface | undefined>(() => rem.getPowerupPropertyAsRichText?.(POWERUP.EDIT_LATER, 'Message'), undefined),
       ask<string | undefined>(() => rem.getHighlightColor?.(), undefined),
       has(POWERUP.PDF_HIGHLIGHT),
       ask<AnyRem[]>(() => rem.getTagRems?.(), []),
@@ -1066,6 +1140,7 @@ export const collectBody = async (
       hasContent(rem.backText) ? wayOf(rem) : undefined,
       isMarkedPrivate(rem),
     ]);
+    if (page && opts.paper && (await has(ZOTERO_ITEM_POWERUP))) opts.paper(rem);
     // RemNote also hides lines of the user's: a finished to-do while completed ones are collapsed, a bullet tagged with the
     // one above it. So it must be a property's row, too (HX-01).
     const ofProperty = async (): Promise<boolean> => {
@@ -1113,7 +1188,8 @@ export const collectBody = async (
       chips.push(chip(href ? `<a href="${escapeHtml(href)}">${label}</a>` : label));
     }
     chips.push(...look.marks.map(chip));
-    if (look.later.trim()) chips.push(chip(`✎ ${escapeHtml(look.later.trim())}`));
+    const later = (await richTextToHtml(look.later, ref, opts)).trim();
+    if (later) chips.push(chip(`✎ ${later}`));
     return chips;
   };
 
