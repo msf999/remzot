@@ -11,10 +11,11 @@ Information/
 # Machine-local Claude Code settings (permissions etc.) — not shared.
 .claude/
 
-# Project guide (CLAUDE.md), its dated work log (LOG.md) and to-do list (REMINDERS.md) — kept
-# local, not committed. NOTE: iCloud sync is gone (2026-09-01), so these no longer reach other
-# machines at all.
+# Project notes — kept out of git: the project guide, the log, the reminders, the manual, reviews, messages.
 CLAUDE.md
+/agent-notes/
+/INBOX.md
+# … and their places until 2027-01-01
 /LOG.md
 /REMINDERS.md
 
@@ -24,5 +25,5 @@ PluginZip.zip
 scripts/
 TESTPLAN.md
 TESTRESULTS.md
-# Prompts to the remote review sessions, and what comes back (see CLAUDE.md) — kept local: this repository is public.
+# Prompts to the remote review sessions, and what came back, until 2027-01-01 (now in agent-notes/reviews/).
 cloud-sessions/
